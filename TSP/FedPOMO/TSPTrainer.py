@@ -122,7 +122,7 @@ class TSPTrainer:
             remaining = train_num_episode - episode
             batch_size = min(self.trainer_params['train_batch_size'], remaining)
 
-            avg_score, avg_loss = self._train_one_batch(batch_size) #每轮episode都会生成batch_size个TSP问题实例，episode的增长步长是batch_size
+            avg_score, avg_loss = self._train_one_batch(batch_size, epoch) #每轮episode都会生成batch_size个TSP问题实例，episode的增长步长是batch_size
             score_AM.update(avg_score, batch_size)
             loss_AM.update(avg_loss, batch_size)
 
@@ -143,7 +143,14 @@ class TSPTrainer:
 
         return score_AM.avg, loss_AM.avg
 #执行一个批次（batch）的训练过程。首先，它准备训练所需的组件和数据，然后使用模型进行 POMO Rollout，计算损失和得分，进行反向传播更新模型。最后，它返回该批次的平均得分和平均损失。
-    def _train_one_batch(self, batch_size):
+    # def _train_one_batch(self, batch_size):
+    def _train_one_batch(self, batch_size, epoch):
+        # 动态 Masking 概率函数
+        def dynamic_mask_prob(epoch):
+            max_epoch = self.trainer_params['epochs']
+            return max(0.4, min(1.0, epoch / max_epoch))  # 最低值为 0.4，避免过小
+
+        current_mask_prob = dynamic_mask_prob(epoch)
 
         # Prep
         ###############################################
@@ -159,7 +166,8 @@ class TSPTrainer:
         ###############################################
         state, reward, done = self.env.pre_step() #调用环境对象的 pre_step 方法，该方法返回当前状态（state）、奖励（reward）和完成标志（done）。它在每个 POMO Rollout 过程的开始阶段调用一次，以初始化环境状态。
         while not done: #只要完成标志 done 不为 True，就会执行 POMO Rollout 过程，循环选择动作，并记录每个目标的选择概率到 prob_list 中。这个过程会执行多个采样轨迹，每个轨迹都会在循环中更新选择概率。
-            selected, prob = self.model(state) #selected 是模型预测的选取的动作（即选择哪些目标），prob 是每个目标被选择的概率。prob 的形状是 (batch, pomo)，其中每一行表示一个样本在每个 POMO 中选择每个目标的概率。
+            # selected, prob = self.model(state) #selected 是模型预测的选取的动作（即选择哪些目标），prob 是每个目标被选择的概率。prob 的形状是 (batch, pomo)，其中每一行表示一个样本在每个 POMO 中选择每个目标的概率。
+            selected, prob = self.model(state, mask_prob=current_mask_prob)
             # shape: (batch, pomo)
             state, reward, done = self.env.step(selected) #调用环境对象的 step 方法，传入模型预测的动作 selected，更新环境状态。它返回更新后的状态 state、奖励 reward 和完成标志 done。
             prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2) #在每个循环迭代中，将 prob 张量沿着第三个维度连接到 prob_list 中，导致 prob_list 的第三个维度是第三个维度增长为每个 POMO 中选择每个目标的概率。

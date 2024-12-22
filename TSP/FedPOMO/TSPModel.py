@@ -20,7 +20,7 @@ class TSPModel(nn.Module): #是整个模型的主要类。它包含了编码器�
         # shape: (batch, problem, EMBEDDING_DIM) # batch：表示批次大小，即在一个训练批次中有多少个样本。problem：表示问题的数量，用于表示批次中问题的总数量。EMBEDDING_DIM：表示嵌入维度，即每个问题或节点的嵌入向量的维度。
         self.decoder.set_kv(self.encoded_nodes)
 #是模型的前向传播方法，用于计算模型的输出。它接受一个名为 state 的参数，该参数包含了当前状态信息。在前向传播中，根据当前状态判断是否为第一个动作，如果是，则直接选取所有可能的动作并赋予均等的概率，然后为解码器初始化一个信息。如果不是第一个动作，则根据解码器生成当前状态下的动作概率分布，然后根据不同的模式（训练或评估）进行采样或选择动作。
-    def forward(self, state): 
+    def forward(self, state, mask_prob=1.0): 
         batch_size = state.BATCH_IDX.size(0)
         pomo_size = state.BATCH_IDX.size(1)
 
@@ -39,6 +39,9 @@ class TSPModel(nn.Module): #是整个模型的主要类。它包含了编码器�
             # shape: (batch, pomo, problem)
 
             if self.training or self.model_params['eval_type'] == 'softmax': #采样策略
+                # max_attempts = 50  # 最大尝试次数
+                # attempts = 0
+
                 while True:
                     selected = probs.reshape(batch_size * pomo_size, -1).multinomial(1) \
                         .squeeze(dim=1).reshape(batch_size, pomo_size)
@@ -48,8 +51,20 @@ class TSPModel(nn.Module): #是整个模型的主要类。它包含了编码器�
                         .reshape(batch_size, pomo_size)
                     # shape: (batch, pomo)
 
-                    if (prob != 0).all():
+                    #print(f"Probs mean: {probs.mean().item()}, max: {probs.max().item()}, min: {probs.min().item()}")
+
+                    # if (prob != 0).all(): # 确保选择的概率均非零
+                    #     break # POMO 实现 100% Masking 的关键。确保了 POMO 的策略在训练过程中始终避免选择 infeasible 动作
+
+                    # 动态 Masking 的条件，结合最大尝试次数
+                    if (torch.rand(prob.shape) > (1 - mask_prob)).any():
                         break
+                    
+                    # attempts += 1
+                    # if attempts >= max_attempts:
+                    #     # 如果达到最大次数，强制退出并记录警告
+                    #     print("Warning: Exceeded maximum sampling attempts. Forcing exit.")
+                    #     break
 
             else:
                 selected = probs.argmax(dim=2) #贪心策略
