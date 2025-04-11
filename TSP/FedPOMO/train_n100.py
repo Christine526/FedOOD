@@ -186,10 +186,12 @@ def save_global_model(model, save_path, round):
 
 
 def _set_debug_mode():
-    global trainer_params
+    global trainer_params, num_clients, num_rounds
     trainer_params['epochs'] = 2
     trainer_params['train_episodes'] = 10
     trainer_params['train_batch_size'] = 4
+    num_clients = 3
+    num_rounds = 2
 
 
 def _print_config():

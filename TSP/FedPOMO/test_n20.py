@@ -3,7 +3,7 @@
 
 DEBUG_MODE = False
 USE_CUDA = not DEBUG_MODE
-CUDA_DEVICE_NUM = 8
+CUDA_DEVICE_NUM = 2
 
 
 ##########################################################################################
@@ -32,7 +32,7 @@ from TSPTester import TSPTester as Tester
 env_params = {
     'problem_size': 20,
     'pomo_size': 20,
-    'distribution': 'uniform', #指定测试实例的分布为gaussian、cluster或uniform，如果不在这里指定则默认是uniform
+    'distribution': 'cluster', #指定测试实例的分布为gaussian、cluster或uniform，如果不在这里指定则默认是uniform
 }
 
 model_params = {
@@ -50,9 +50,9 @@ tester_params = {
     'use_cuda': USE_CUDA,
     'cuda_device_num': CUDA_DEVICE_NUM,
     'model_load': {        
-        'path': 'result/20240116_190755_train__tsp_n20',  # directory path of pre-trained model and log files saved.
+        'path': 'result/20241228_215513_train__tsp_n20/client_2',  # directory path of pre-trained model and log files saved.
         'type': 'checkpoint',  # 可以是 'globalModel' 或 'checkpoint'
-        'epoch': 50,  # epoch version of pre-trained model to laod.
+        'epoch': 20,  # epoch version of pre-trained model to laod.
     },
     'test_episodes': 100*1000,
     'test_batch_size': 10000,
