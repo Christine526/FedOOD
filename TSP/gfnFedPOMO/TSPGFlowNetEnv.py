@@ -120,7 +120,7 @@ class TSPGFlowNetEnv(DiscreteEnv):
         super().__init__(
             n_actions=problem_size + 1,  # 在 GFlowNet 框架内部默认额外添加了一个"exit"动作
             s0=s0,
-            state_shape=(problem_size,),
+            state_shape=(problem_size,),  # 状态形状就是路径长度
             sf=sf,
         )
         
@@ -145,9 +145,9 @@ class TSPGFlowNetEnv(DiscreteEnv):
         """
         # 创建全-1张量
         states = torch.full(batch_shape + (self.problem_size,), 
-                            fill_value=-1, 
-                            dtype=torch.long,
-                            device=self._device)
+                          fill_value=-1, 
+                          dtype=torch.long,
+                          device=self._device)
         
         # 随机确定已访问城市的数量（至少访问1个，最多访问problem_size-1个）
         visited_count = torch.randint(1, self.problem_size, batch_shape, device=self._device)
@@ -269,10 +269,74 @@ class TSPGFlowNetEnv(DiscreteEnv):
                 
         return new_states
     
+    # def convert_tsp_reward(self, distances: torch.Tensor, alpha: float = 5.0, base: float = 2.0) -> torch.Tensor:
+    #     """将TSP的路径长度转换为GFlowNet可用的正值奖励
+        
+    #     特点：
+    #     1. 直接基于距离计算奖励，不使用归一化
+    #     2. 保持数值稳定性
+    #     3. 适应多起点策略的不同路径长度
+    #     4. 使用相对于最优距离的比率计算奖励
+        
+    #     Args:
+    #         distances: 路径长度张量，可以是1D [batch_size] 或 2D [batch_size, pomo_size]
+    #         alpha: 控制奖励衰减速率的参数，越大对差异越敏感
+    #         base: 指数函数的底数，控制奖励的范围
+            
+    #     Returns:
+    #         转换后的正值奖励，形状与输入相同
+    #     """
+    #     # 确保输入是2D张量
+    #     if distances.dim() == 1:
+    #         distances = distances.unsqueeze(-1)  # [batch_size, 1]
+            
+    #     print("\n=== 调试信息 ===")
+    #     print(f"原始距离: {distances.squeeze()}")
+            
+    #     # 1. 找到最短距离作为参考
+    #     min_distance = distances.min()
+    #     print(f"最短距离: {min_distance.item():.4f}")
+        
+    #     # 2. 计算每条路径相对于最短路径的比率
+    #     relative_distances = distances / min_distance
+    #     print(f"相对距离比: {relative_distances.squeeze()}")
+        
+    #     # 3. 使用指数函数计算奖励
+    #     # 当距离等于最短距离时，relative_distances = 1，得到最高奖励 1.0
+    #     # 当距离越长，relative_distances > 1，奖励迅速降低
+    #     rewards = torch.exp(-alpha * (relative_distances - 1))
+    #     print(f"最终奖励: {rewards.squeeze()}")
+        
+    #     # 如果输入是1D，返回1D结果
+    #     if distances.size(-1) == 1:
+    #         rewards = rewards.squeeze(-1)
+            
+    #     return rewards
+    
+    def convert_tsp_reward(self, distances: torch.Tensor, alpha: float = 5.0, base: float = 2.0) -> torch.Tensor:
+        """
+        将 TSP 路径长度张量转换为 GFlowNet 使用的正值 reward，支持 batch_size × pomo_size 输入
+        """
+        if distances.dim() == 1:
+            distances = distances.unsqueeze(1)  # 转为 [batch_size, 1]
+
+        # min 距离按行取最小（每个样本独立归一化）
+        min_distance = distances.min(dim=1, keepdim=True)[0]  # [batch_size, 1]
+
+        relative_distances = distances / min_distance  # [batch_size, pomo_size]
+        rewards = base ** (-alpha * (relative_distances - 1))
+        rewards = torch.clamp(rewards, min=1e-4)
+
+        print("原始距离：", distances.squeeze())
+        print("最小距离：", min_distance.squeeze())
+        print("relative：", relative_distances.squeeze())
+        print("reward：", rewards.squeeze())
+
+        return rewards.squeeze(1) if rewards.shape[1] == 1 else rewards
+    
+
     def reward(self, final_states: TSPStates) -> torch.Tensor:
         """计算终止状态的奖励
-        
-        奖励是路径总长度的负值
         
         Args:
             final_states: 终止状态
@@ -281,10 +345,18 @@ class TSPGFlowNetEnv(DiscreteEnv):
             奖励张量
         """
         # 计算路径长度
-        travel_distances = self._get_travel_distance(final_states.tensor)
+        distances = self._get_travel_distance(final_states.tensor)
+        print(f"\n计算奖励 - 状态张量形状: {final_states.tensor.shape}")
+        print(f"计算的距离形状: {distances.shape}")
         
-        # 返回负距离作为奖励（最小化距离等于最大化奖励）
-        return -travel_distances
+        # 转换为GFlowNet可用的正值奖励
+        rewards = self.convert_tsp_reward(
+            distances,
+            alpha=5.0,   # 降低alpha以减少惩罚的剧烈程度
+            base=2.0    # 保持base不变
+        )
+        
+        return rewards
     
     def log_reward(self, final_states: TSPStates) -> torch.Tensor:
         """计算终止状态的对数奖励
@@ -295,13 +367,9 @@ class TSPGFlowNetEnv(DiscreteEnv):
         Returns:
             对数奖励张量
         """
-        # 获取基础奖励
         rewards = self.reward(final_states)
-        
-        # 所有奖励都是负值，所以取相反数再取对数，然后再取相反数
-        log_rewards = -torch.log(-rewards)
-        
-        return log_rewards
+        # 由于rewards已经是正值，直接取对数
+        return torch.log(rewards)
     
     def _get_travel_distance(self, tours: torch.Tensor) -> torch.Tensor:
         """计算路径的总长度
