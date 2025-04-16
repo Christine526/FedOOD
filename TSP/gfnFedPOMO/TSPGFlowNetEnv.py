@@ -14,8 +14,16 @@ class TSPStates(DiscreteStates):
     """
     state_shape = None  # 将在make_states_class中被设置
     
-    def __init__(self, tensor: torch.Tensor):
-        super().__init__(tensor)  # shape: [batch_size, problem_size]
+    def __init__(self, tensor: torch.Tensor, forward_masks: Optional[torch.Tensor] = None, 
+                 backward_masks: Optional[torch.Tensor] = None):
+        """初始化TSP状态
+        
+        Args:
+            tensor: 状态张量，形状为[batch_size, problem_size]
+            forward_masks: 前向动作掩码
+            backward_masks: 后向动作掩码
+        """
+        super().__init__(tensor, forward_masks, backward_masks)
         
     def is_terminal(self) -> torch.BoolTensor:
         """判断状态是否为终止状态（所有城市都被访问）"""
@@ -23,18 +31,25 @@ class TSPStates(DiscreteStates):
     
     def get_visited_mask(self) -> torch.BoolTensor:
         """获取每个状态中已访问城市的掩码"""
-        batch_size, problem_size = self.tensor.shape
+        batch_size = self.tensor.shape[0]
+        problem_size = self.tensor.shape[1]
+        device = self.tensor.device
         
         # 创建一个所有城市的掩码矩阵
         all_cities_mask = torch.zeros((batch_size, problem_size), 
                                      dtype=torch.bool, 
-                                     device=self.tensor.device)
+                                     device=device)
         
         # 标记已访问的城市
         for i in range(batch_size):
-            visited = self.tensor[i][self.tensor[i] >= 0]
-            if len(visited) > 0:  # 确保有已访问的城市
-                all_cities_mask[i, visited] = True
+            # 获取非负值的索引（已访问的城市）
+            visited_indices = torch.where(self.tensor[i] >= 0)[0]
+            if len(visited_indices) > 0:
+                # 获取已访问的城市ID，并确保它们在有效范围内
+                visited = self.tensor[i][visited_indices]
+                valid_visits = visited[visited < problem_size]
+                if len(valid_visits) > 0:
+                    all_cities_mask[i].scatter_(0, valid_visits, True)
                 
         return all_cities_mask
     
@@ -75,6 +90,8 @@ class TSPGFlowNetEnv(DiscreteEnv):
         self.problem_size = problem_size
         # 如果没有指定pomo_size，默认设为与problem_size相同
         self.pomo_size = problem_size if pomo_size is None else pomo_size
+        self.batch_size = batch_size
+        self._device = device
         
         # 初始状态：全部为-1的张量，表示所有城市都未访问
         s0 = torch.full((problem_size,), fill_value=-1, dtype=torch.long, device=device)
@@ -86,23 +103,22 @@ class TSPGFlowNetEnv(DiscreteEnv):
         if city_coords is not None:
             if city_coords.dim() == 3:  # [batch_size, problem_size, 2]
                 self.city_coords = city_coords.to(device)
-                self.batch_size = city_coords.shape[0]
             else:  # [problem_size, 2]
                 self.city_coords = city_coords.unsqueeze(0).to(device)
-                self.batch_size = 1
+                
+            # 确保city_coords的形状正确
+            if self.city_coords.shape[1] != problem_size:
+                raise ValueError(f"city_coords的第二维应为problem_size({problem_size})，"
+                               f"但得到了{self.city_coords.shape[1]}")
         else:
             # 生成batch_size个问题实例
             from TSProblemDef import get_random_problems
-            problems = get_random_problems(batch_size, problem_size, distribution=distribution)
-            self.city_coords = problems.to(device)
-            self.batch_size = batch_size
-            
-        # 记录环境设备
-        self._device = device
+            self.city_coords = get_random_problems(batch_size, problem_size, 
+                                                 distribution=distribution).to(device)
             
         # 初始化父类
         super().__init__(
-            n_actions=problem_size,  # 动作数 = 城市数量
+            n_actions=problem_size + 1,  # 在 GFlowNet 框架内部默认额外添加了一个"exit"动作
             s0=s0,
             state_shape=(problem_size,),
             sf=sf,
@@ -155,16 +171,17 @@ class TSPGFlowNetEnv(DiscreteEnv):
         Args:
             states: 状态对象
         """
-        batch_size = states.batch_shape[0]
-        
-        # 安全获取设备
-        device = states.tensor.device if hasattr(states, 'tensor') and isinstance(states.tensor, torch.Tensor) else torch.device('cpu')
+        # 获取当前状态的batch_size和设备
+        batch_size = states.tensor.shape[0]
+        device = states.tensor.device
 
         # 初始化前向和后向掩码
-        forward_masks = torch.ones((batch_size, self.n_actions), 
+        forward_masks = torch.ones((batch_size, self.n_actions),
                                   dtype=torch.bool, 
                                   device=device)
-        backward_masks = torch.zeros((batch_size, self.n_actions), 
+        
+        # 注意：后向掩码的动作数量应该是n_actions - 1
+        backward_masks = torch.zeros((batch_size, self.n_actions - 1),
                                     dtype=torch.bool, 
                                     device=device)
         
@@ -172,7 +189,11 @@ class TSPGFlowNetEnv(DiscreteEnv):
         visited_mask = states.get_visited_mask()
         
         # 前向掩码：已访问城市不能再次访问，未访问城市可以访问
-        forward_masks[visited_mask] = False
+        # 对每个批次单独处理，避免形状不匹配问题
+        for i in range(batch_size):
+            # 确保索引在有效范围内
+            if i < visited_mask.shape[0]:
+                forward_masks[i, :self.problem_size][visited_mask[i]] = False
         
         # 对于每个样本，计算后向掩码
         for i in range(batch_size):
@@ -183,15 +204,18 @@ class TSPGFlowNetEnv(DiscreteEnv):
             if curr_pos > 0:
                 # 获取该位置的城市ID
                 prev_city = states.tensor[i, curr_pos-1].item()
-                # 允许回退到该城市
-                backward_masks[i, prev_city] = True
+                # 确保索引在有效范围内
+                if prev_city < self.n_actions - 1:
+                    # 允许回退到该城市（注意：后向动作不包含exit动作）
+                    backward_masks[i, prev_city] = True
         
         # 设置掩码到状态对象
         states.forward_masks = forward_masks
         states.backward_masks = backward_masks
         
         # 允许在终止状态下exit
-        states.set_exit_masks(states.is_terminal(), allow_exit=True)
+        is_terminal = states.is_terminal().to(device)
+        states.set_exit_masks(is_terminal)
     
     def step(self, states: TSPStates, actions: Actions) -> torch.Tensor:
         """在环境中执行一步
@@ -289,11 +313,16 @@ class TSPGFlowNetEnv(DiscreteEnv):
             路径长度张量，形状为[batch_size]
         """
         batch_size = tours.shape[0]
+        device = tours.device
         
         # 获取按照路径顺序排列的城市坐标
-        coords_batch = torch.zeros((batch_size, self.problem_size, 2), device=tours.device)
+        coords_batch = torch.zeros((batch_size, self.problem_size, 2), device=device)
+        
+        # city_coords的形状为[batch_size, problem_size, 2]
         for i in range(batch_size):
-            coords_batch[i] = self.city_coords[tours[i]]
+            # 确保索引在有效范围内
+            batch_idx = i % self.city_coords.shape[0]
+            coords_batch[i] = self.city_coords[batch_idx][tours[i]]
             
         # 计算相邻城市间的距离
         dists = torch.norm(coords_batch[:, 1:] - coords_batch[:, :-1], p=2, dim=2)

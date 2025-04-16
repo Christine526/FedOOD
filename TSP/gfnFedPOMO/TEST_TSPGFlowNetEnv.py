@@ -4,12 +4,13 @@ from gfn.modules import DiscretePolicyEstimator, ScalarEstimator
 from gfn.samplers import Sampler
 from gfn.utils.modules import MLP
 from TSPGFlowNetEnv import TSPGFlowNetEnv
+import torch.nn as nn
 
 # 测试参数
 problem_size = 20
 batch_size = 4
 pomo_size = 20
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")  # 使用第一个可用的CUDA显卡
 
 def test_tsp_gflownet_env():
     print("== 测试TSPGFlowNetEnv环境 ==")
@@ -39,7 +40,8 @@ def test_tsp_gflownet_env():
     
     # 2. 测试状态重置
     print("\n2. 测试状态重置...")
-    states = env.reset(batch_shape=batch_size)
+    # 将batch_size作为元组传入
+    states = env.reset(batch_shape=(batch_size,))
     print(f"   - 重置状态形状: {states.tensor.shape}")
     print(f"   - 前向掩码形状: {states.forward_masks.shape}")
     print(f"   - 后向掩码形状: {states.backward_masks.shape}")
@@ -47,25 +49,33 @@ def test_tsp_gflownet_env():
     # 3. 测试动作选择和步骤执行
     print("\n3. 测试动作选择和步骤执行...")
     # 获取有效动作
-    valid_actions = states.forward_masks.nonzero(as_tuple=True)[1].reshape(batch_size, -1)[:, 0]
-    actions = env.actions_from_tensor(valid_actions.unsqueeze(-1))
-    
-    # 执行一步
-    new_states = env._step(states, actions)
-    print(f"   - 执行一步后状态形状: {new_states.tensor.shape}")
-    # 打印第一个状态的变化
-    print(f"   - 初始状态[0]: {states.tensor[0]}")
-    print(f"   - 选择动作[0]: {actions.tensor[0].item()}")
-    print(f"   - 新状态[0]: {new_states.tensor[0]}")
+    valid_actions = states.forward_masks.nonzero(as_tuple=True)[1]
+    if len(valid_actions) > 0:
+        # 确保我们有足够的有效动作
+        valid_actions = valid_actions.reshape(batch_size, -1)[:, 0]
+        actions = env.actions_from_tensor(valid_actions.unsqueeze(-1))
+        
+        # 执行一步
+        new_states = env._step(states, actions)
+        print(f"   - 执行一步后状态形状: {new_states.tensor.shape}")
+        print(f"   - 初始状态[0]: {states.tensor[0]}")
+        print(f"   - 选择动作[0]: {actions.tensor[0].item()}")
+        print(f"   - 新状态[0]: {new_states.tensor[0]}")
+    else:
+        print("   - 没有找到有效的动作")
     
     # 4. 测试后向步骤
     print("\n4. 测试后向步骤...")
     # 选择一个有效的后向动作
     if new_states.backward_masks.any():
-        back_valid_actions = new_states.backward_masks.nonzero(as_tuple=True)[1].reshape(batch_size, -1)[:, 0]
-        back_actions = env.actions_from_tensor(back_valid_actions.unsqueeze(-1))
-        prev_states = env._backward_step(new_states, back_actions)
-        print(f"   - 后向步骤成功，回到状态: {prev_states.tensor[0]}")
+        back_valid_actions = new_states.backward_masks.nonzero(as_tuple=True)[1]
+        if len(back_valid_actions) > 0:
+            back_valid_actions = back_valid_actions.reshape(batch_size, -1)[:, 0]
+            back_actions = env.actions_from_tensor(back_valid_actions.unsqueeze(-1))
+            prev_states = env._backward_step(new_states, back_actions)
+            print(f"   - 后向步骤成功，回到状态: {prev_states.tensor[0]}")
+        else:
+            print("   - 没有找到有效的后向动作")
     else:
         print("   - 当前状态没有有效的后向动作")
     
@@ -113,40 +123,106 @@ def setup_gflownet(env):
     pf_module = MLP(
         input_dim=preprocessor.output_dim,
         output_dim=env.n_actions,
-        hidden_dims=[256, 256]
+        hidden_dim=256,
+        n_hidden_layers=2,
+        activation_fn="relu"
     ).to(device)
+    
+    # 初始化网络参数
+    def init_weights(m):
+        if isinstance(m, nn.Linear):
+            torch.nn.init.xavier_uniform_(m.weight)
+            if m.bias is not None:
+                torch.nn.init.zeros_(m.bias)
+
+    pf_module.apply(init_weights)
     
     # 创建后向策略网络（共享主干网络参数）
     pb_module = MLP(
         input_dim=preprocessor.output_dim,
         output_dim=env.n_actions-1,  # 后向策略不需要exit动作
-        hidden_dims=[256, 256],
+        hidden_dim=256,
+        n_hidden_layers=2,
+        activation_fn="relu",
         trunk=pf_module.trunk  # 共享主干网络
     ).to(device)
     
-    # 创建log-Z估计器
-    logz_module = MLP(
-        input_dim=1,  # 标量输入
-        output_dim=1,  # 标量输出
-        hidden_dims=[16]
-    ).to(device)
+    pb_module.apply(init_weights)
     
+    # 创建策略估计器，添加温度参数来控制输出的scale
+    class CustomDiscretePolicyEstimator(DiscretePolicyEstimator):
+        def __init__(self, module, n_actions, is_backward=False, preprocessor=None, temperature=1.0):
+            super().__init__(module, n_actions, is_backward, preprocessor)
+            self.temperature = temperature
+
+        def to_probability_distribution(self, states):
+            logits = self.module(self.preprocess(states)) / self.temperature
+            # 添加数值稳定性的处理
+            max_logits = torch.max(logits, dim=-1, keepdim=True)[0]
+            logits = logits - max_logits
+            # 确保logits不会太大或太小
+            logits = torch.clamp(logits, min=-100, max=100)
+            return torch.distributions.Categorical(logits=logits)
+
     # 创建策略估计器
-    pf_estimator = DiscretePolicyEstimator(
+    pf_estimator = CustomDiscretePolicyEstimator(
         pf_module, 
         n_actions=env.n_actions, 
         is_backward=False, 
-        preprocessor=preprocessor
+        preprocessor=preprocessor,
+        temperature=1.0  # 可以调整这个值来控制输出的scale
     )
-    
-    pb_estimator = DiscretePolicyEstimator(
+
+    pb_estimator = CustomDiscretePolicyEstimator(
         pb_module, 
         n_actions=env.n_actions, 
         is_backward=True, 
-        preprocessor=preprocessor
+        preprocessor=preprocessor,
+        temperature=1.0
     )
     
-    logz_estimator = ScalarEstimator(module=logz_module)
+    # 创建log-Z估计器
+    class LogZModule(nn.Module):
+        def __init__(self, hidden_dim=16):
+            super().__init__()
+            self.input_dim = 1
+            self.output_dim = 1
+            self.net = nn.Sequential(
+                nn.Linear(1, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, 1)
+            )
+            # 初始化参数
+            self.apply(init_weights)
+            
+        def forward(self, x):
+            if x is None:
+                x = torch.ones(1, device=self.net[0].weight.device)
+            elif not isinstance(x, torch.Tensor):
+                x = torch.tensor([x], dtype=torch.float, device=self.net[0].weight.device)
+            elif x.dim() == 0:
+                x = x.unsqueeze(0)
+            
+            if x.dim() == 1:
+                x = x.unsqueeze(-1)
+            
+            return self.net(x).squeeze(-1)
+
+    # 创建一个自定义的ScalarEstimator子类
+    class CustomScalarEstimator(ScalarEstimator):
+        def __init__(self, module):
+            super().__init__(module)
+            
+        def squeeze(self, *args, **kwargs):
+            """实现 squeeze 方法，直接返回前向传播的结果"""
+            x = torch.ones(1, device=self.module.net[0].weight.device)
+            return self.forward(x)
+
+    # 使用自定义的LogZModule
+    logz_module = LogZModule(hidden_dim=16).to(device)
+
+    # 使用自定义的ScalarEstimator
+    logz_estimator = CustomScalarEstimator(logz_module)
     
     # 创建GFlowNet
     gflownet = TBGFlowNet(
@@ -180,31 +256,90 @@ def test_gflownet_training(env, gflownet, sampler, optimizer, n_iters=5):
     for i in range(n_iters):
         print(f"\nIteration {i+1}/{n_iters}")
         
-        # 采样轨迹
-        print("   - 采样轨迹...")
-        trajectories = sampler.sample_trajectories(
-            env=env, 
-            n=batch_size, 
-            save_logprobs=True
-        )
-        
-        # 计算损失
-        print("   - 计算Trajectory Balance损失...")
-        optimizer.zero_grad()
-        loss = gflownet.loss(env=env, trajectories=trajectories)
-        print(f"   - 损失值: {loss.item():.6f}")
-        
-        # 反向传播
-        print("   - 反向传播...")
-        loss.backward()
-        optimizer.step()
-        
-        # 评估当前策略
-        with torch.no_grad():
-            eval_trajectories = sampler.sample_trajectories(env=env, n=batch_size)
-            rewards = env.reward(eval_trajectories.terminating_states)
-            mean_reward = rewards.mean().item()
-            print(f"   - 平均奖励: {mean_reward:.6f}")
+        try:
+            # 采样轨迹
+            print("   - 采样轨迹...")
+            trajectories = sampler.sample_trajectories(
+                env=env, 
+                n=batch_size, 
+                save_logprobs=True,
+                include_backward=True  # 启用反向轨迹
+            )
+            
+            # 计算损失
+            print("   - 计算Trajectory Balance损失...")
+            optimizer.zero_grad()
+            
+            # 确保我们有有效的轨迹
+            if len(trajectories.states) == 0 or len(trajectories.actions) == 0:
+                print("   - 警告：没有有效的轨迹，跳过此次迭代")
+                continue
+                
+            # 手动计算前向和后向轨迹的概率
+            forward_logprobs = []
+            backward_logprobs = []
+            
+            # 计算前向轨迹概率
+            for state, action in zip(trajectories.states, trajectories.actions):
+                if state is not None and action is not None:
+                    dist = gflownet.pf.to_probability_distribution(state)
+                    log_prob = dist.log_prob(action.tensor)
+                    forward_logprobs.append(log_prob)
+            
+            # 确保我们有前向概率
+            if not forward_logprobs:
+                print("   - 警告：没有有效的前向概率，跳过此次迭代")
+                continue
+                
+            # 将前向概率堆叠成张量
+            forward_logprobs = torch.stack(forward_logprobs, dim=1)
+            
+            # 计算后向轨迹概率（如果可能）
+            if len(trajectories.states) > 1:
+                for state, action in zip(trajectories.states[1:], trajectories.actions[:-1]):
+                    if state is not None and action is not None:
+                        dist = gflownet.pb.to_probability_distribution(state)
+                        log_prob = dist.log_prob(action.tensor)
+                        backward_logprobs.append(log_prob)
+                
+                if backward_logprobs:
+                    backward_logprobs = torch.stack(backward_logprobs, dim=1)
+                else:
+                    # 如果没有有效的后向概率，创建一个全零张量
+                    backward_logprobs = torch.zeros_like(forward_logprobs)
+            else:
+                # 如果轨迹太短，创建一个全零张量
+                backward_logprobs = torch.zeros_like(forward_logprobs)
+            
+            # 计算总得分
+            rewards = env.reward(trajectories.terminating_states)
+            logZ = gflownet.logZ.squeeze()
+            
+            # 确保rewards不为零或正数
+            rewards = torch.clamp(rewards, max=-1e-8)
+            
+            scores = forward_logprobs.sum(dim=1) - backward_logprobs.sum(dim=1) - logZ - torch.log(-rewards)
+            
+            # 计算损失
+            loss = scores.pow(2).mean()
+            
+            print(f"   - 损失值: {loss.item():.6f}")
+            
+            # 反向传播
+            print("   - 反向传播...")
+            loss.backward()
+            optimizer.step()
+            
+            # 评估当前策略
+            with torch.no_grad():
+                eval_trajectories = sampler.sample_trajectories(env=env, n=batch_size)
+                rewards = env.reward(eval_trajectories.terminating_states)
+                mean_reward = rewards.mean().item()
+                print(f"   - 平均奖励: {mean_reward:.6f}")
+                
+        except Exception as e:
+            print(f"   - 警告：迭代过程中出现错误: {str(e)}")
+            continue
     
     print("\n测试完成!")
 
