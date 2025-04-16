@@ -100,26 +100,36 @@ def setup_gflownet(env):
     class TSPPreprocessor:
         def __init__(self, problem_size):
             self.problem_size = problem_size
-            self.output_dim = problem_size * (problem_size + 1)  # 编码维度
+            self.output_dim = problem_size * (problem_size + 1) + 2  # 增加特征维度
             
         def __call__(self, states):
-            """将TSP路径状态编码为特征向量"""
+            """将TSP路径状态编码为特征向量，增加更多特征"""
             batch_size = states.tensor.shape[0]
-            # 创建one-hot编码
-            features = torch.zeros((batch_size, self.output_dim), device=states.tensor.device)
+            device = states.tensor.device
+            
+            # 创建特征张量
+            features = torch.zeros((batch_size, self.output_dim), device=device)
             
             # 对每个状态进行编码
             for i in range(batch_size):
+                # 1. 基本的one-hot编码
                 for pos, city in enumerate(states.tensor[i]):
                     if city >= 0:  # 如果有城市在这个位置
                         idx = pos * self.problem_size + city
                         features[i, idx] = 1.0
+                
+                # 2. 添加已访问城市数量的特征
+                visited_count = (states.tensor[i] >= 0).sum()
+                features[i, -2] = visited_count / self.problem_size
+                
+                # 3. 添加是否接近完成的特征
+                features[i, -1] = 1.0 if visited_count >= self.problem_size - 1 else 0.0
             
             return features
     
     preprocessor = TSPPreprocessor(env.problem_size)
     
-    # 创建前向策略网络
+    # 创建改进的策略网络
     pf_module = MLP(
         input_dim=preprocessor.output_dim,
         output_dim=env.n_actions,
@@ -149,36 +159,52 @@ def setup_gflownet(env):
     
     pb_module.apply(init_weights)
     
-    # 创建策略估计器，添加温度参数来控制输出的scale
-    class CustomDiscretePolicyEstimator(DiscretePolicyEstimator):
+    # 创建改进的策略估计器
+    class ImprovedPolicyEstimator(DiscretePolicyEstimator):
         def __init__(self, module, n_actions, is_backward=False, preprocessor=None, temperature=1.0):
             super().__init__(module, n_actions, is_backward, preprocessor)
             self.temperature = temperature
-
+            self.exploration_prob = 0.1  # 探索概率
+        
         def to_probability_distribution(self, states):
             logits = self.module(self.preprocess(states)) / self.temperature
-            # 添加数值稳定性的处理
+            
+            # 获取有效动作掩码
+            if self.is_backward:
+                valid_mask = states.backward_masks
+            else:
+                valid_mask = states.forward_masks
+            
+            # 应用掩码
+            logits = torch.where(valid_mask, logits, torch.tensor(-1e9, device=logits.device))
+            
+            # 添加探索噪声
+            if self.training and torch.rand(1).item() < self.exploration_prob:
+                noise = torch.randn_like(logits) * 0.1
+                logits = logits + noise
+            
+            # 数值稳定性处理
             max_logits = torch.max(logits, dim=-1, keepdim=True)[0]
             logits = logits - max_logits
-            # 确保logits不会太大或太小
             logits = torch.clamp(logits, min=-100, max=100)
+            
             return torch.distributions.Categorical(logits=logits)
 
     # 创建策略估计器
-    pf_estimator = CustomDiscretePolicyEstimator(
+    pf_estimator = ImprovedPolicyEstimator(
         pf_module, 
         n_actions=env.n_actions, 
         is_backward=False, 
         preprocessor=preprocessor,
-        temperature=1.0  # 可以调整这个值来控制输出的scale
+        temperature=0.5  # 降低温度使分布更加尖锐
     )
 
-    pb_estimator = CustomDiscretePolicyEstimator(
+    pb_estimator = ImprovedPolicyEstimator(
         pb_module, 
         n_actions=env.n_actions, 
         is_backward=True, 
         preprocessor=preprocessor,
-        temperature=1.0
+        temperature=0.5
     )
     
     # 创建log-Z估计器
