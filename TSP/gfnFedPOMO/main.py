@@ -7,7 +7,7 @@
 
 DEBUG_MODE = False
 USE_CUDA = not DEBUG_MODE
-CUDA_DEVICE_NUM = 1
+CUDA_DEVICE_NUM = 7
 
 
 ##########################################################################################
@@ -40,11 +40,11 @@ device = torch.device(f"cuda:{CUDA_DEVICE_NUM}" if USE_CUDA else "cpu")
 
 # parameters to change
 num_clients = 3 # 更改num_clients时也需要更改client_env_params
-num_rounds = 50
+num_rounds = 25
 
 env_params = {
-    'problem_size': 50,
-    'pomo_size': 50,
+    'problem_size': 20,
+    'pomo_size': 20,
 }
 
 model_params = {
@@ -89,7 +89,7 @@ trainer_params = {
 
 logger_params = {
     'log_file': {
-        'desc': 'train__tsp_n50',
+        'desc': 'train__tsp_n20',
         'filename': 'run_log'
     }
 }

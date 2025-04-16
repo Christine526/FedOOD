@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import torch
 
-from TSProblemDef import get_random_problems, augment_xy_data_by_8_fold
+from FedOOD.TSP.TSProblemDef import get_random_problems, augment_xy_data_by_8_fold
 
 @dataclass
 class Reset_State:
