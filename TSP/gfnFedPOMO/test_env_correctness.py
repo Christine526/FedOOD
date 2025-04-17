@@ -11,23 +11,23 @@ def test_reward_calculation():
     2. 相对差异是否合理反映
     3. 多起点策略下的奖励分布
     """
-    print("\n=== 测试奖励计算 ===")
+    print("\n=== Testing Reward Calculation ===")
     
     # 创建一个小规模的测试环境
     problem_size = 5
-    batch_size = 2
+    batch_size = 1
     pomo_size = 4
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     
-    # 创建一个确定性的环境用于测试
-    # 设置固定的城市坐标
+    # 创建一个有明显最优解的问题实例
+    # 使用不规则的城市分布，确保不同路径有明显的质量差异
     city_coords = torch.tensor([
-        [0.0, 0.0],  # 城市0在原点
-        [1.0, 0.0],  # 城市1
-        [1.0, 1.0],  # 城市2
-        [0.0, 1.0],  # 城市3
-        [0.5, 0.5],  # 城市4在中心
-    ], device=device).unsqueeze(0)  # 添加batch维度
+        [0.0, 0.0],    # 城市0：原点
+        [2.0, 0.0],    # 城市1：较远的右侧
+        [2.0, 2.0],    # 城市2：右上角
+        [0.0, 0.5],    # 城市3：靠近原点的上方
+        [1.0, 0.2],    # 城市4：偏右下方
+    ], device=device).unsqueeze(0)
     
     env = TSPGFlowNetEnv(
         problem_size=problem_size,
@@ -39,10 +39,10 @@ def test_reward_calculation():
     
     # 创建不同质量的路径进行测试
     paths = [
-        [0, 1, 2, 3, 4],  # 较好的路径
-        [0, 2, 4, 1, 3],  # 一般的路径
-        [0, 4, 1, 3, 2],  # 较差的路径
-        [0, 3, 1, 4, 2],  # 最差的路径
+        [0, 3, 4, 1, 2],  # 较好的路径：从原点开始，逐渐向右上方移动
+        [0, 1, 2, 3, 4],  # 一般的路径：来回移动较多
+        [0, 2, 1, 4, 3],  # 较差的路径：多次穿越
+        [0, 2, 4, 1, 3],  # 最差的路径：大量交叉
     ]
     
     # 将路径转换为状态张量
@@ -53,18 +53,64 @@ def test_reward_calculation():
     rewards = env.reward(states)
     log_rewards = env.log_reward(states)
     
-    print("\n1. 奖励值范围检查:")
-    print(f"奖励范围: [{rewards.min().item():.4f}, {rewards.max().item():.4f}]")
-    print(f"对数奖励范围: [{log_rewards.min().item():.4f}, {log_rewards.max().item():.4f}]")
+    print("\n1. Path Quality Analysis:")
+    print(f"Reward range: [{rewards.min().item():.4f}, {rewards.max().item():.4f}]")
+    print(f"Log reward range: [{log_rewards.min().item():.4f}, {log_rewards.max().item():.4f}]")
     
     # 计算路径长度
     distances = env._get_travel_distance(states.tensor)
-    print("\n2. 路径质量与奖励对应关系:")
+    print("\n2. Path Quality vs Rewards:")
     for i, path in enumerate(paths):
-        print(f"路径 {path}:")
-        print(f"  - 距离: {distances[0].item():.4f}")
-        print(f"  - 奖励: {rewards[0].item():.4f}")
-        print(f"  - 对数奖励: {log_rewards[0].item():.4f}")
+        print(f"\nPath {i + 1}:")
+        print(f"  Route: {path}")
+        print(f"  Distance: {distances[i].item():.4f}")
+        print(f"  Reward: {rewards[i].item():.4f}")
+        print(f"  Log Reward: {log_rewards[i].item():.4f}")
+    
+    # 绘制解的可视化
+    plt.figure(figsize=(15, 5))
+    
+    # 设置字体
+    plt.rcParams['font.sans-serif'] = ['DejaVu Sans']  # 使用更通用的字体
+    plt.rcParams['axes.unicode_minus'] = False  # 正确显示负号
+    
+    # 绘制城市位置和路径
+    plt.subplot(121)
+    cities = city_coords[0].cpu().numpy()
+    plt.scatter(cities[:, 0], cities[:, 1], c='red', s=100)
+    
+    # 添加城市标签
+    for i, (x, y) in enumerate(cities):
+        plt.annotate(f'City {i}', (x, y))
+    
+    # 绘制最佳路径（距离最短的路径）
+    best_path_idx = distances.argmin().item()
+    best_path = paths[best_path_idx]
+    
+    # 使用不同颜色绘制所有路径
+    colors = ['b-', 'g--', 'r:', 'm-.']
+    for i, path in enumerate(paths):
+        path_coords = cities[path]
+        # 添加返回起点的连线
+        path_coords = np.vstack([path_coords, path_coords[0]])
+        plt.plot(path_coords[:, 0], path_coords[:, 1], colors[i], 
+                label=f'Path {i+1} (D={distances[i].item():.2f})')
+    
+    plt.title('City Locations and Paths')
+    plt.legend()
+    plt.grid(True)
+    
+    # 绘制奖励分布
+    plt.subplot(122)
+    plt.bar(range(len(rewards)), rewards.cpu().numpy())
+    plt.title('Reward Distribution')
+    plt.xlabel('Path Index')
+    plt.ylabel('Reward Value')
+    plt.grid(True)
+    
+    plt.tight_layout()
+    plt.savefig('pomo_test_results.png')
+    plt.close()
     
     return env, rewards, log_rewards, distances
 
@@ -158,8 +204,8 @@ def test_pomo_strategy():
     
     # 创建测试环境
     problem_size = 5
-    batch_size = 2
-    pomo_size = problem_size  # 使用所有城市作为起点
+    batch_size = 1  # 使用1个batch进行测试
+    pomo_size = 4  # 使用4个城市作为起点
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     
     # 创建一个有明显最优解的问题实例
@@ -179,43 +225,59 @@ def test_pomo_strategy():
         device=device
     )
     
-    # 为每个起点生成一个贪心解
-    solutions = []
-    distances = []
-    rewards = []
+    # 创建初始状态张量 [batch_size, pomo_size, problem_size]
+    states_tensor = torch.full((batch_size, pomo_size, problem_size), 
+                             fill_value=-1, 
+                             dtype=torch.long, 
+                             device=device)
     
-    for start_city in range(problem_size):
-        # 创建初始状态
-        state = torch.full((problem_size,), fill_value=-1, dtype=torch.long, device=device)
-        state[0] = start_city
-        state = state.unsqueeze(0)  # 添加batch维度
-        states = env.states_from_tensor(state)
+    # 设置每个序列的起始城市
+    for i in range(pomo_size):
+        states_tensor[:, i, 0] = i
+    
+    # 将状态张量重塑为 [batch_size * pomo_size, problem_size]
+    states = env.states_from_tensor(states_tensor.reshape(-1, problem_size))
+    
+    # 使用贪心策略构建所有路径
+    for step in range(1, problem_size):
+        # 获取当前位置的城市索引
+        current_cities = states.tensor[:, step-1]
         
-        # 使用贪心策略构建路径
-        current_city = start_city
-        remaining_cities = set(range(problem_size)) - {start_city}
+        # 为每个序列找到最近的未访问城市
+        next_cities = torch.zeros_like(current_cities)
+        for b in range(batch_size * pomo_size):
+            visited = set(states.tensor[b, :step].cpu().numpy())
+            current_city = current_cities[b].item()
+            
+            # 找到最近的未访问城市
+            min_dist = float('inf')
+            best_city = -1
+            for city in range(problem_size):
+                if city not in visited:
+                    dist = torch.norm(city_coords[0, current_city] - city_coords[0, city])
+                    if dist < min_dist:
+                        min_dist = dist
+                        best_city = city
+            next_cities[b] = best_city
         
-        for _ in range(problem_size - 1):
-            next_city = min(
-                remaining_cities,
-                key=lambda x: torch.norm(city_coords[0, current_city] - city_coords[0, x])
-            )
-            pos = (states.tensor[0] == -1).nonzero(as_tuple=True)[0][0]
-            states.tensor[0, pos] = next_city
-            current_city = next_city
-            remaining_cities.remove(next_city)
-        
-        # 记录解和对应的距离
-        solutions.append(states.tensor[0].cpu().numpy())
-        distances.append(env._get_travel_distance(states.tensor)[0].item())
-        rewards.append(env.reward(states)[0].item())
+        # 更新状态
+        states.tensor[:, step] = next_cities
+    
+    # 计算所有路径的距离和奖励
+    distances = env._get_travel_distance(states.tensor)  # [batch_size * pomo_size]
+    rewards = env.reward(states)  # [batch_size * pomo_size]
+    
+    # 重塑结果为 [batch_size, pomo_size]
+    distances = distances.view(batch_size, pomo_size)
+    rewards = rewards.view(batch_size, pomo_size)
+    solutions = states.tensor.view(batch_size, pomo_size, problem_size)
     
     print("\n1. 不同起点的解:")
-    for i, (solution, distance, reward) in enumerate(zip(solutions, distances, rewards)):
+    for i in range(pomo_size):
         print(f"\n起点 {i}:")
-        print(f"路径: {solution}")
-        print(f"距离: {distance:.4f}")
-        print(f"奖励: {reward:.4f}")
+        print(f"路径: {solutions[0, i].cpu().numpy()}")
+        print(f"距离: {distances[0, i].item():.4f}")
+        print(f"奖励: {rewards[0, i].item():.4f}")
     
     # 绘制解的可视化
     plt.figure(figsize=(15, 5))
@@ -228,22 +290,22 @@ def test_pomo_strategy():
         plt.annotate(f'City {i}', (x, y))
     
     # 绘制最佳解的路径
-    best_solution_idx = np.argmin(distances)
-    best_solution = solutions[best_solution_idx]
+    best_solution_idx = distances[0].argmin().item()
+    best_solution = solutions[0, best_solution_idx].cpu().numpy()
     for i in range(len(best_solution)):
         city1 = cities[best_solution[i]]
         city2 = cities[best_solution[(i + 1) % len(best_solution)]]
         plt.plot([city1[0], city2[0]], [city1[1], city2[1]], 'b-')
     
-    plt.title(f'最佳路径 (起点: 城市 {best_solution[0]})')
+    plt.title(f'Best Path (Starting from City {best_solution[0]})')
     plt.grid(True)
     
     # 绘制奖励分布
     plt.subplot(122)
-    plt.bar(range(len(rewards)), rewards)
-    plt.title('不同起点的奖励分布')
-    plt.xlabel('起点城市')
-    plt.ylabel('奖励值')
+    plt.bar(range(pomo_size), rewards[0].cpu().numpy())
+    plt.title('Reward Distribution Across Starting Points')
+    plt.xlabel('Starting City')
+    plt.ylabel('Reward Value')
     plt.grid(True)
     
     plt.tight_layout()
@@ -251,15 +313,15 @@ def test_pomo_strategy():
     plt.close()
     
     print(f"\n2. 统计信息:")
-    print(f"最短距离: {min(distances):.4f}")
-    print(f"最长距离: {max(distances):.4f}")
-    print(f"平均距离: {np.mean(distances):.4f}")
-    print(f"距离标准差: {np.std(distances):.4f}")
+    print(f"最短距离: {distances[0].min().item():.4f}")
+    print(f"最长距离: {distances[0].max().item():.4f}")
+    print(f"平均距离: {distances[0].mean().item():.4f}")
+    print(f"距离标准差: {distances[0].std().item():.4f}")
     
-    print(f"\n最高奖励: {max(rewards):.4f}")
-    print(f"最低奖励: {min(rewards):.4f}")
-    print(f"平均奖励: {np.mean(rewards):.4f}")
-    print(f"奖励标准差: {np.std(rewards):.4f}")
+    print(f"\n最高奖励: {rewards[0].max().item():.4f}")
+    print(f"最低奖励: {rewards[0].min().item():.4f}")
+    print(f"平均奖励: {rewards[0].mean().item():.4f}")
+    print(f"奖励标准差: {rewards[0].std().item():.4f}")
     
     return env, solutions, distances, rewards
 

@@ -269,72 +269,50 @@ class TSPGFlowNetEnv(DiscreteEnv):
                 
         return new_states
     
-    # def convert_tsp_reward(self, distances: torch.Tensor, alpha: float = 5.0, base: float = 2.0) -> torch.Tensor:
-    #     """将TSP的路径长度转换为GFlowNet可用的正值奖励
-        
-    #     特点：
-    #     1. 直接基于距离计算奖励，不使用归一化
-    #     2. 保持数值稳定性
-    #     3. 适应多起点策略的不同路径长度
-    #     4. 使用相对于最优距离的比率计算奖励
-        
-    #     Args:
-    #         distances: 路径长度张量，可以是1D [batch_size] 或 2D [batch_size, pomo_size]
-    #         alpha: 控制奖励衰减速率的参数，越大对差异越敏感
-    #         base: 指数函数的底数，控制奖励的范围
-            
-    #     Returns:
-    #         转换后的正值奖励，形状与输入相同
-    #     """
-    #     # 确保输入是2D张量
-    #     if distances.dim() == 1:
-    #         distances = distances.unsqueeze(-1)  # [batch_size, 1]
-            
-    #     print("\n=== 调试信息 ===")
-    #     print(f"原始距离: {distances.squeeze()}")
-            
-    #     # 1. 找到最短距离作为参考
-    #     min_distance = distances.min()
-    #     print(f"最短距离: {min_distance.item():.4f}")
-        
-    #     # 2. 计算每条路径相对于最短路径的比率
-    #     relative_distances = distances / min_distance
-    #     print(f"相对距离比: {relative_distances.squeeze()}")
-        
-    #     # 3. 使用指数函数计算奖励
-    #     # 当距离等于最短距离时，relative_distances = 1，得到最高奖励 1.0
-    #     # 当距离越长，relative_distances > 1，奖励迅速降低
-    #     rewards = torch.exp(-alpha * (relative_distances - 1))
-    #     print(f"最终奖励: {rewards.squeeze()}")
-        
-    #     # 如果输入是1D，返回1D结果
-    #     if distances.size(-1) == 1:
-    #         rewards = rewards.squeeze(-1)
-            
-    #     return rewards
-    
     def convert_tsp_reward(self, distances: torch.Tensor, alpha: float = 5.0, base: float = 2.0) -> torch.Tensor:
+        """将TSP的路径长度转换为GFlowNet可用的正值奖励
+        
+        特点：
+        1. 在每个TSP问题实例内计算相对奖励
+        2. 保持数值稳定性
+        3. 适应多起点策略的不同路径长度
+        4. 使用相对于问题实例内最优距离的比率计算奖励
+        
+        Args:
+            distances: 路径长度张量，形状为[batch_size * pomo_size]，
+                     其中每个batch包含pomo_size条路径
+            alpha: 控制奖励衰减速率的参数，越大对差异越敏感
+            base: 指数函数的底数，控制奖励的范围
+            
+        Returns:
+            转换后的正值奖励，形状与输入相同 [batch_size * pomo_size]
         """
-        将 TSP 路径长度张量转换为 GFlowNet 使用的正值 reward，支持 batch_size × pomo_size 输入
-        """
-        if distances.dim() == 1:
-            distances = distances.unsqueeze(1)  # 转为 [batch_size, 1]
-
-        # min 距离按行取最小（每个样本独立归一化）
-        min_distance = distances.min(dim=1, keepdim=True)[0]  # [batch_size, 1]
-
-        relative_distances = distances / min_distance  # [batch_size, pomo_size]
-        rewards = base ** (-alpha * (relative_distances - 1))
-        rewards = torch.clamp(rewards, min=1e-4)
-
-        print("原始距离：", distances.squeeze())
-        print("最小距离：", min_distance.squeeze())
-        print("relative：", relative_distances.squeeze())
-        print("reward：", rewards.squeeze())
-
-        return rewards.squeeze(1) if rewards.shape[1] == 1 else rewards
+        # 重塑张量为 [batch_size, pomo_size]，使每个问题实例的路径分组在一起
+        batch_size = distances.size(0) // self.pomo_size
+        distances = distances.view(batch_size, self.pomo_size)
+            
+        print("\n=== 调试信息 ===")
+        print(f"原始距离: {distances.reshape(-1)}")
+        print(f"距离张量形状: {distances.shape}")
+        print(f"每个问题实例的路径数量: {self.pomo_size}")
+            
+        # 1. 在每个问题实例内找最短距离
+        min_distances = distances.min(dim=1, keepdim=True)[0]  # [batch_size, 1]
+        print(f"每个问题实例的最短距离: {min_distances.squeeze()}")
+        
+        # 2. 计算每条路径相对于其问题实例内最短路径的比率
+        relative_distances = distances / min_distances
+        print(f"相对距离比: {relative_distances.reshape(-1)}")
+        
+        # 3. 使用指数函数计算奖励
+        # 当距离等于最短距离时，relative_distances = 1，得到最高奖励 1.0
+        # 当距离越长，relative_distances > 1，奖励迅速降低
+        rewards = torch.exp(-alpha * (relative_distances - 1))
+        print(f"最终奖励: {rewards.reshape(-1)}")
+        
+        # 返回与输入相同形状的奖励 [batch_size * pomo_size]
+        return rewards.reshape(-1)
     
-
     def reward(self, final_states: TSPStates) -> torch.Tensor:
         """计算终止状态的奖励
         
@@ -342,20 +320,22 @@ class TSPGFlowNetEnv(DiscreteEnv):
             final_states: 终止状态
             
         Returns:
-            奖励张量
+            奖励张量，形状为[batch_size]
         """
-        # 计算路径长度
+        # 计算路径长度 [batch_size, pomo_size]
         distances = self._get_travel_distance(final_states.tensor)
-        print(f"\n计算奖励 - 状态张量形状: {final_states.tensor.shape}")
-        print(f"计算的距离形状: {distances.shape}")
         
         # 转换为GFlowNet可用的正值奖励
         rewards = self.convert_tsp_reward(
             distances,
-            alpha=5.0,   # 降低alpha以减少惩罚的剧烈程度
-            base=2.0    # 保持base不变
+            alpha=5.0,   # 控制奖励衰减速率的参数
+            base=2.0     # 指数函数的底数
         )
         
+        # 如果有多起点策略，取每个batch中的最大奖励
+        if rewards.dim() == 2:
+            rewards = rewards.max(dim=1)[0]  # [batch_size]
+            
         return rewards
     
     def log_reward(self, final_states: TSPStates) -> torch.Tensor:
@@ -375,16 +355,20 @@ class TSPGFlowNetEnv(DiscreteEnv):
         """计算路径的总长度
         
         Args:
-            tours: 路径张量，形状为[batch_size, problem_size]
+            tours: 路径张量，形状为[batch_size, problem_size] 或 [batch_size, pomo_size, problem_size]
             
         Returns:
-            路径长度张量，形状为[batch_size]
+            路径长度张量，形状为[batch_size, pomo_size]
         """
-        batch_size = tours.shape[0]
+        # 确保输入是3D张量
+        if tours.dim() == 2:
+            tours = tours.unsqueeze(1)  # [batch_size, 1, problem_size]
+            
+        batch_size, pomo_size, problem_size = tours.shape
         device = tours.device
         
         # 获取按照路径顺序排列的城市坐标
-        coords_batch = torch.zeros((batch_size, self.problem_size, 2), device=device)
+        coords_batch = torch.zeros((batch_size, pomo_size, problem_size, 2), device=device)
         
         # city_coords的形状为[batch_size, problem_size, 2]
         for i in range(batch_size):
@@ -393,13 +377,13 @@ class TSPGFlowNetEnv(DiscreteEnv):
             coords_batch[i] = self.city_coords[batch_idx][tours[i]]
             
         # 计算相邻城市间的距离
-        dists = torch.norm(coords_batch[:, 1:] - coords_batch[:, :-1], p=2, dim=2)
+        dists = torch.norm(coords_batch[:, :, 1:] - coords_batch[:, :, :-1], p=2, dim=3)
         
         # 计算从最后一个城市回到第一个城市的距离
-        loop_dists = torch.norm(coords_batch[:, 0] - coords_batch[:, -1], p=2, dim=1)
+        loop_dists = torch.norm(coords_batch[:, :, 0] - coords_batch[:, :, -1], p=2, dim=2)
         
-        # 返回总距离
-        return dists.sum(dim=1) + loop_dists
+        # 返回总距离 [batch_size, pomo_size]
+        return dists.sum(dim=2) + loop_dists
 
 class TSPEnvAdapter:
     """适配器类，使TSPGFlowNetEnv兼容原始FedPOMO接口"""
