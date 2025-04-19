@@ -268,8 +268,9 @@ class TSPTrainer:
                 flat_mask = state.ninf_mask.reshape(batch_size * pomo_size, -1)
                 flat_logits = flat_logits + flat_mask
             
-            # Get probabilities
-            flat_probs = torch.softmax(flat_logits, dim=-1)
+            # Get probabilities - 使用temperature参数控制策略的锐度
+            temperature = self.trainer_params.get('temperature', 1.0)  # 默认值为1.0
+            flat_probs = torch.softmax(flat_logits / temperature, dim=-1)
             
             # Implement exploration based on exploration_prob parameter
             if 'exploration_prob' in self.trainer_params and random.random() < self.trainer_params['exploration_prob']:
@@ -352,7 +353,7 @@ class TSPTrainer:
         
         # 为每个轨迹计算权重
         # 计算权重矩阵 shape: [batch_size, pomo_size]
-        def calculate_weights(rewards, temperature=0.5, best_boost=2.0):
+        def calculate_weights(rewards, weight_temp=0.5, best_boost=2.0):
             # 找到每个批次中的最佳路径索引
             _, best_indices = rewards.max(dim=1, keepdim=True)  # [batch_size, 1]
             
@@ -363,7 +364,7 @@ class TSPTrainer:
             normalized_rewards = (rewards - min_rewards) / (max_rewards - min_rewards + 1e-10)
             
             # 使用softmax进一步强调高奖励路径
-            weights = torch.softmax(normalized_rewards * temperature, dim=1)
+            weights = torch.softmax(normalized_rewards * weight_temp, dim=1)
             
             # 为最佳路径提供额外增强
             best_mask = torch.zeros_like(weights).scatter_(1, best_indices, 1.0)
@@ -375,10 +376,9 @@ class TSPTrainer:
             return weights
 
         # 实现加权TB损失
-        # 在TB损失计算之前，使用trainer_params中的weight_temp和best_boost
-        weight_temp = self.trainer_params.get('weight_temp', 2.0)  # Default to 2.0 if not provided
-        best_boost = self.trainer_params.get('best_boost', 2.0)    # Default to 2.0 if not provided
-        weights = calculate_weights(reward, temperature=weight_temp, best_boost=best_boost)
+        weight_temp = self.trainer_params.get('weight_temp')  
+        best_boost = self.trainer_params.get('best_boost')   
+        weights = calculate_weights(reward, weight_temp=weight_temp, best_boost=best_boost)
 
         # Get log rewards (clamped for stability)
         log_rewards = torch.log(torch.clamp(reward, min=1e-10))  # [batch_size, pomo_size]

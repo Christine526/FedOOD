@@ -5,9 +5,9 @@
 ##########################################################################################
 # Machine Environment Config
 
-DEBUG_MODE = True
+DEBUG_MODE = False
 USE_CUDA = not DEBUG_MODE
-CUDA_DEVICE_NUM = 7
+CUDA_DEVICE_NUM = 1
 
 
 ##########################################################################################
@@ -62,10 +62,10 @@ model_params = {
 
 # GFlowNet specific parameters
 gflownet_params = {
-    'temperature': 0.5,       # Temperature for softmax sampling in policies
-    'exploration_prob': 0.1,  # Probability of taking random exploration steps
-    'best_boost': 2.0,        # Boost factor for the best solution in weighted loss
-    'weight_temp': 2.0,       # Temperature for calculating weights in weighted loss
+    'temperature': 0.5,       # Temperature for softmax sampling in policies 较高温度（>1.0）：使概率分布更加平滑，增加探索；较低温度（<1.0）：使概率分布更加尖锐，聚焦在高概率动作上
+    'exploration_prob': 0.01,  # Probability of taking random exploration steps
+    'best_boost': 3.0,        # Boost factor for the best solution in weighted loss 越高损失计算越关注好的解
+    'weight_temp': 1.0,       # Temperature for calculating weights in weighted loss 越高损失计算越关注好的解
     'lr_logz': 1e-2,          # Learning rate for logZ parameter
 }
 
