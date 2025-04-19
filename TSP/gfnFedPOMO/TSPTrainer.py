@@ -61,9 +61,6 @@ class TSPTrainer:
         
         self.optimizer = Optimizer(self.model.parameters(), **self.optimizer_params['optimizer'])
         self.scheduler = Scheduler(self.optimizer, **self.optimizer_params['scheduler'])
-
-        # GFlowNet parameters
-        self.log_reward_clip_min = -100.0  # Prevent extreme negative values
         
         # Restore
         self.start_epoch = 1
@@ -296,41 +293,54 @@ class TSPTrainer:
         else:
             total_log_pb = torch.zeros_like(total_log_pf)
         
+        # 为每个轨迹计算权重
+        # 计算权重矩阵 shape: [batch_size, pomo_size]
+        def calculate_weights(rewards, temperature=2.0, best_boost=2.0):
+            # 找到每个批次中的最佳路径索引
+            _, best_indices = rewards.max(dim=1, keepdim=True)  # [batch_size, 1]
+            
+            # 创建基础权重，基于奖励归一化
+            # 先归一化到[0,1]范围
+            min_rewards = rewards.min(dim=1, keepdim=True)[0]
+            max_rewards = rewards.max(dim=1, keepdim=True)[0]
+            normalized_rewards = (rewards - min_rewards) / (max_rewards - min_rewards + 1e-10)
+            
+            # 使用softmax进一步强调高奖励路径
+            weights = torch.softmax(normalized_rewards * temperature, dim=1)
+            
+            # 为最佳路径提供额外增强
+            best_mask = torch.zeros_like(weights).scatter_(1, best_indices, 1.0)
+            weights = weights + best_mask * best_boost
+            
+            # 重新归一化确保每批次权重和为1
+            weights = weights / weights.sum(dim=1, keepdim=True)
+            
+            return weights
+
+        # 实现加权TB损失
+        # 在TB损失计算之前
+        weights = calculate_weights(reward, temperature=2.0, best_boost=2.0)
+
         # Get log rewards (clamped for stability)
-        # In GFlowNet, we want to maximize the reward for shorter paths
-        # reward is already the negative distance in TSPGFlowNetEnv
-        log_rewards = torch.log(torch.clamp(-reward, min=1e-10))  
-        log_rewards = torch.clamp(log_rewards, min=self.log_reward_clip_min)
-        
-        # Compute trajectory balance score
-        # TB score = log P_F(τ) - log P_B(τ) - log R(τ) - log Z
+        log_rewards = torch.log(torch.clamp(reward, min=1e-10))  # [batch_size, pomo_size]
+
+        # Compute trajectory balance score, shape: [batch_size, pomo_size]
         tb_score = total_log_pf - total_log_pb - log_rewards - self.model.logZ
-        
-        # Compute squared loss
-        loss = tb_score.pow(2).mean()
-        
-        # Compute path lengths for monitoring
-        distances = self.env._get_travel_distance()
-        print("\n=== 路径长度计算调试信息 ===")
-        print(f"当前batch所有路径长度:\n{distances}")
-        
-        # 每个问题实例的最短路径长度
-        batch_min_lengths, _ = distances.min(dim=1)  # [batch_size]
-        print(f"每个问题的最短路径长度: {batch_min_lengths}")
-        
-        # 当前批次所有问题的平均最短路径长度
-        batch_avg_length = batch_min_lengths.float().mean()  # 标量
-        print(f"当前批次平均路径长度: {batch_avg_length.item()}")
-        
-        # Keep reward for GFlowNet training
-        max_pomo_reward, _ = reward.max(dim=1)
-        
-        # Optimizer Step
+
+        # 应用权重并计算加权平均损失
+        weighted_loss = (tb_score.pow(2) * weights).sum() / batch_size
+
+        # 使用加权损失进行反向传播
         self.model.zero_grad()
-        loss.backward()
+        weighted_loss.backward()
         self.optimizer.step()
         
-        return batch_avg_length.item(), batch_min_lengths, loss.item()
+        # 计算平均路径长度 - 这是缺失的部分
+        distances = self.env._get_travel_distance()  # 获取当前路径的距离
+        batch_avg_length = distances.mean()  # 计算平均距离
+        batch_min_lengths = distances.min(dim=1)[0]  # 每个批次的最短距离
+        
+        return batch_avg_length.item(), batch_min_lengths, weighted_loss.item()
     
     
 

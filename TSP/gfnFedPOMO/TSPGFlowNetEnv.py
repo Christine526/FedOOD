@@ -171,42 +171,36 @@ class TSPGFlowNetEnv(DiscreteEnv):
         Args:
             states: 状态对象
         """
-        # 获取当前状态的batch_size和设备
-        batch_size = states.tensor.shape[0]
-        device = states.tensor.device
-
-        # 初始化前向和后向掩码
-        forward_masks = torch.ones((batch_size, self.n_actions),
-                                  dtype=torch.bool, 
-                                  device=device)
-        
-        # 注意：后向掩码的动作数量应该是n_actions - 1
-        backward_masks = torch.zeros((batch_size, self.n_actions - 1),
-                                    dtype=torch.bool, 
-                                    device=device)
-        
         # 获取已访问城市的掩码
-        visited_mask = states.get_visited_mask()
+        visited_mask = states.get_visited_mask()  # [batch_size, problem_size]
         
-        # 前向掩码：已访问城市不能再次访问，未访问城市可以访问
-        # 对每个批次单独处理，避免形状不匹配问题
+        # 创建前向和后向掩码 - 注意后向掩码形状应该是(batch_size, self.n_actions - 1)
+        batch_size = states.tensor.shape[0]
+        forward_masks = torch.ones((batch_size, self.n_actions), dtype=torch.bool, device=states.tensor.device)
+        backward_masks = torch.zeros((batch_size, self.n_actions - 1), dtype=torch.bool, device=states.tensor.device)
+        
         for i in range(batch_size):
-            # 确保索引在有效范围内
-            if i < visited_mask.shape[0]:
-                forward_masks[i, :self.problem_size][visited_mask[i]] = False
+            # 修复：确保索引范围正确
+            valid_size = min(self.problem_size, visited_mask.shape[1])
+            forward_masks[i, :valid_size][visited_mask[i, :valid_size]] = False
         
         # 对于每个样本，计算后向掩码
         for i in range(batch_size):
             # 获取当前位置
-            curr_pos = states.get_current_position()[i].item()
+            curr_pos = states.get_current_position()[i]
+            
+            # 检查并处理多维张量情况
+            if curr_pos.dim() > 0 and curr_pos.numel() > 1:
+                curr_pos = curr_pos[0].item()
+            else:
+                curr_pos = curr_pos.item()
             
             # 如果curr_pos > 0，说明可以回退到前一个城市
             if curr_pos > 0:
                 # 获取该位置的城市ID
                 prev_city = states.tensor[i, curr_pos-1].item()
-                # 确保索引在有效范围内
+                # 确保索引在有效范围内，注意这里不包括exit动作
                 if prev_city < self.n_actions - 1:
-                    # 允许回退到该城市（注意：后向动作不包含exit动作）
                     backward_masks[i, prev_city] = True
         
         # 设置掩码到状态对象
@@ -214,7 +208,7 @@ class TSPGFlowNetEnv(DiscreteEnv):
         states.backward_masks = backward_masks
         
         # 允许在终止状态下exit
-        is_terminal = states.is_terminal().to(device)
+        is_terminal = states.is_terminal().to(states.tensor.device)
         states.set_exit_masks(is_terminal)
     
     def step(self, states: TSPStates, actions: Actions) -> torch.Tensor:
@@ -270,20 +264,20 @@ class TSPGFlowNetEnv(DiscreteEnv):
         return new_states
     
     def _get_travel_distance(self, tours: torch.Tensor) -> torch.Tensor:
-        """计算路径的总长度
+        """计算路径的总长度"""
         
-        Args:
-            tours: 路径张量，形状为[batch_size, pomo_size, problem_size]
-            如果输入是[batch_size, problem_size]，会自动扩展为[batch_size, 1, problem_size]
-            
-        Returns:
-            路径长度张量，形状为[batch_size, pomo_size]
-            对于每个batch中的问题，计算从pomo_size个不同起点出发得到的路径长度
-        """
-        # 确保输入是3D张量 [batch_size, pomo_size, problem_size]
+        print(f"计算距离的tours形状: {tours.shape}")  # 调试信息
+        
+        # 检查维度并自动调整形状
         if tours.dim() == 2:
-            tours = tours.unsqueeze(1)  # [batch_size, 1, problem_size]
-            
+            # 如果是2D张量 [batch_size*pomo_size, problem_size]，则重塑为3D
+            #  GFlowNet模板里，会有代码来 flatten 状态，使之变为[batch_size * pomo_size, problem_size]，需要reshape回去
+            total_size, problem_size = tours.shape
+            batch_size = total_size // self.pomo_size
+            tours = tours.view(batch_size, self.pomo_size, problem_size)
+            print(f"重塑后tours形状: {tours.shape}")  # 显示重塑后的形状
+        
+        # 现在tours保证是3D形状: [batch_size, pomo_size, problem_size]
         batch_size, curr_pomo_size, problem_size = tours.shape
         device = tours.device
         
@@ -308,6 +302,8 @@ class TSPGFlowNetEnv(DiscreteEnv):
         
         # 计算总距离 [batch_size, pomo_size]
         total_dists = dists.sum(dim=2) + loop_dists
+
+        print(f"total_dists: {total_dists}")
         
         return total_dists
 
@@ -321,77 +317,64 @@ class TSPGFlowNetEnv(DiscreteEnv):
         4. 使用相对于问题实例内最优距离的比率计算奖励
         
         Args:
-            distances: 路径长度张量，形状为[batch_size * pomo_size]，
-                     其中每个batch包含pomo_size条路径
+            distances: 路径长度张量，形状为[batch_size, pomo_size]
             alpha: 控制奖励衰减速率的参数，越大对差异越敏感
             base: 指数函数的底数，控制奖励的范围
             
         Returns:
-            转换后的正值奖励，形状与输入相同 [batch_size * pomo_size]
+            转换后的正值奖励，形状与输入相同 [batch_size, pomo_size]
         """
-        # 重塑张量为 [batch_size, pomo_size]，使每个问题实例的路径分组在一起
-        batch_size = distances.size(0) // self.pomo_size
-        distances = distances.view(batch_size, self.pomo_size)
-            
         print("\n=== 奖励计算调试信息 ===")
-        print(f"原始距离: {distances.reshape(-1)}")
-        print(f"距离张量形状: {distances.shape}")
+        print(f"原始距离: {distances}") 
+        print(f"距离张量形状: {distances.shape}") #确保形状为[batch_size, pomo_size]
         print(f"每个问题实例的路径数量: {self.pomo_size}")
             
-        # 1. 在每个问题实例内找最短距离
+        # 1. 在每个问题实例内找最短距离 - 确保是在pomo_size维度上找最小值
         min_distances = distances.min(dim=1, keepdim=True)[0]  # [batch_size, 1]
         print(f"每个问题实例的最短距离: {min_distances.squeeze()}")
         
-        # 2. 计算每条路径相对于其问题实例内最短路径的比率
-        relative_distances = distances / min_distances
-        print(f"相对距离比: {relative_distances.reshape(-1)}")
+        # 2. 修改：明确地广播到每个pomo路径
+        batch_size, pomo_size = distances.shape
+        relative_distances = distances / min_distances.expand(batch_size, pomo_size)
+        print(f"相对距离比: {relative_distances}")
         
         # 3. 使用指数函数计算奖励
         # 当距离等于最短距离时，relative_distances = 1，得到最高奖励 1.0
         # 当距离越长，relative_distances > 1，奖励迅速降低
         rewards = torch.exp(-alpha * (relative_distances - 1))
-        print(f"最终奖励: {rewards.reshape(-1)}")
+        print(f"最终奖励: {rewards}")
         
-        # 返回与输入相同形状的奖励 [batch_size * pomo_size]
-        return rewards.reshape(-1)
+        # 返回奖励 [batch_size, pomo_size]
+        return rewards
     
-    def reward(self, final_states: TSPStates) -> torch.Tensor:
+    def reward(self, final_states_or_tensor):
         """计算终止状态的奖励
         
         Args:
-            final_states: 终止状态
-            
-        Returns:
-            奖励张量，形状为[batch_size]
+            final_states_or_tensor: 终止状态或路径张量
         """
-        # 计算路径长度 [batch_size, pomo_size]
-        distances = self._get_travel_distance(final_states.tensor)
+        # 确保tensor是正确的形状
+        if hasattr(final_states_or_tensor, 'tensor'):
+            tensor = final_states_or_tensor.tensor
+        else:
+            tensor = final_states_or_tensor
         
-        # 转换为GFlowNet可用的正值奖励
-        rewards = self.convert_tsp_reward(
-            distances,
-            alpha=5.0,   # 控制奖励衰减速率的参数
-            base=2.0     # 指数函数的底数
-        )
-        
-        # 如果有多起点策略，取每个batch中的最大奖励
-        if rewards.dim() == 2:
-            rewards = rewards.max(dim=1)[0]  # [batch_size]
+        # 检查并自动调整形状
+        if tensor.dim() == 2:
+            total_size, problem_size = tensor.shape
             
+            # 修复：处理batch_size小于pomo_size的情况
+            if total_size < self.pomo_size:
+                # 合并所有样本为一个批次的多条路径
+                tensor = tensor.unsqueeze(0)  # [1, batch_size, problem_size]
+            else:
+                # 正常情况：重塑为[batch_size, pomo_size, problem_size]
+                batch_size = total_size // self.pomo_size
+                tensor = tensor.view(batch_size, self.pomo_size, problem_size)
+        
+        distances = self._get_travel_distance(tensor)
+        rewards = self.convert_tsp_reward(distances)
         return rewards
-    
-    def log_reward(self, final_states: TSPStates) -> torch.Tensor:
-        """计算终止状态的对数奖励
-        
-        Args:
-            final_states: 终止状态
-            
-        Returns:
-            对数奖励张量
-        """
-        rewards = self.reward(final_states)
-        # 由于rewards已经是正值，直接取对数
-        return torch.log(rewards)
 
 class TSPEnvAdapter:
     """适配器类，使TSPGFlowNetEnv兼容原始FedPOMO接口"""
@@ -498,7 +481,9 @@ class TSPEnvAdapter:
         # 返回值
         done = (self.selected_count == self.problem_size)
         if done:
-            reward = -self._get_travel_distance()
+            # 将张量转换为TSPStates对象
+            states = self.gfn_env.states_from_tensor(self.selected_node_list)
+            reward = self.gfn_env.reward(states)
         else:
             reward = None
             

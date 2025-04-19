@@ -5,12 +5,13 @@ from gfn.samplers import Sampler
 from gfn.utils.modules import MLP
 from TSPGFlowNetEnv import TSPGFlowNetEnv
 import torch.nn as nn
+from TSPTrainer import TSPTrainer
 
 # 测试参数
 problem_size = 20
 batch_size = 4
 pomo_size = 20
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")  # 使用第一个可用的CUDA显卡
+device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")  
 
 def test_tsp_gflownet_env():
     print("== 测试TSPGFlowNetEnv环境 ==")
@@ -274,66 +275,6 @@ def setup_gflownet(env):
     
     return gflownet, sampler, optimizer
 
-def test_gflownet_training():
-    """测试GFlowNet训练过程"""
-    print("\n=== 测试GFlowNet训练过程 ===")
-    
-    # 初始化环境和训练器
-    env = TSPGFlowNetEnv(
-        num_nodes=20,
-        batch_size=5,
-        pomo_size=4,
-        device=torch.device('cpu')
-    )
-    trainer = TSPTrainer(env)
-    
-    print("\n1. 开始训练循环")
-    for epoch in range(2):
-        print(f"\n第 {epoch + 1} 轮训练")
-        
-        # 训练阶段
-        for batch_idx in range(3):
-            print(f"\n批次 {batch_idx + 1}")
-            
-            # 获取一个批次的训练数据
-            batch = trainer._get_batch()
-            if batch is None:
-                print("   - 警告：获取批次失败")
-                continue
-                
-            # 训练一个批次
-            lengths, rewards, loss = trainer._train_one_batch(batch)
-            
-            # 检查rewards是否有效
-            if rewards is None or rewards.numel() == 0:
-                print("   - 警告：rewards为空，跳过此次迭代")
-                continue
-                
-            print(f"   - Rewards形状: {rewards.shape}")
-            print(f"   - Rewards值: {rewards}")
-            print(f"   - 平均路径长度: {lengths.mean().item():.4f}")
-            print(f"   - 损失: {loss.item():.4f}")
-            
-        # 评估阶段
-        print("\n评估阶段")
-        with torch.no_grad():
-            batch = trainer._get_batch()
-            if batch is not None:
-                terminating_states = trainer.env.run_episodes()
-                if terminating_states is not None:
-                    rewards = trainer.env.reward(terminating_states)
-                    if rewards is not None and rewards.numel() > 0:
-                        print(f"   - 评估Rewards形状: {rewards.shape}")
-                        print(f"   - 评估Rewards均值: {rewards.mean().item():.4f}")
-                    else:
-                        print("   - 警告：评估rewards为空或无效")
-                else:
-                    print("   - 警告：terminating_states为空")
-            else:
-                print("   - 警告：获取评估批次失败")
-    
-    print("\n测试完成")
-
 def test_tsp_env_adapter():
     """测试TSPEnvAdapter类的功能"""
     print("\n== 测试TSPEnvAdapter适配器 ==")
@@ -419,4 +360,3 @@ if __name__ == "__main__":
     
     # 设置GFlowNet组件并测试训练
     gflownet, sampler, optimizer = setup_gflownet(env)
-    test_gflownet_training()

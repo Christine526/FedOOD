@@ -133,7 +133,7 @@ def test_gflownet_integration(use_cuda=True, cuda_device_num=0):
     print(f"验证阶段平均路径长度: {distances.mean().item():.4f}")
     
     # GFlowNet环境的奖励计算
-    gfn_rewards = env.convert_tsp_reward(distances.reshape(-1))
+    gfn_rewards = env.convert_tsp_reward(distances)
     print(f"验证阶段GFlowNet奖励形状: {gfn_rewards.shape}")
     print(f"验证阶段GFlowNet奖励范围: [{gfn_rewards.min().item():.4f}, {gfn_rewards.max().item():.4f}]")
     print(f"验证阶段平均奖励: {gfn_rewards.mean().item():.4f}")
@@ -164,7 +164,7 @@ def test_gflownet_integration(use_cuda=True, cuda_device_num=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='测试GFlowNet集成')
     parser.add_argument('--no-cuda', action='store_true', help='禁用GPU进行测试')
-    parser.add_argument('--cuda-device', type=int, default=0, help='指定使用的CUDA设备号（默认：0）')
+    parser.add_argument('--cuda-device', type=int, default=1, help='指定使用的CUDA设备号（默认：1）')
     args = parser.parse_args()
     
     # 除非明确指定--no-cuda，否则默认使用CUDA

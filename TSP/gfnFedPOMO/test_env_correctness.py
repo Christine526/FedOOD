@@ -3,6 +3,12 @@ import numpy as np
 from TSPGFlowNetEnv import TSPGFlowNetEnv
 import matplotlib.pyplot as plt
 
+device = torch.device("cuda:1" if torch.cuda.is_available() else "cpu")
+# 创建一个小规模的测试环境
+problem_size = 5
+batch_size = 2
+pomo_size = 4
+
 def test_reward_calculation():
     """测试奖励计算的合理性
     
@@ -12,12 +18,6 @@ def test_reward_calculation():
     3. 多起点策略下的奖励分布
     """
     print("\n=== Testing Reward Calculation ===")
-    
-    # 创建一个小规模的测试环境
-    problem_size = 5
-    batch_size = 1
-    pomo_size = 4
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     
     # 创建一个有明显最优解的问题实例
     # 使用不规则的城市分布，确保不同路径有明显的质量差异
@@ -37,20 +37,30 @@ def test_reward_calculation():
         device=device
     )
     
-    # 创建不同质量的路径进行测试
+    # 修改：确保路径形状正确 [batch_size, pomo_size, problem_size]
+    # 将独立的路径合并为一个batch中的多个pomo路径
     paths = [
-        [0, 3, 4, 1, 2],  # 较好的路径：从原点开始，逐渐向右上方移动
-        [0, 1, 2, 3, 4],  # 一般的路径：来回移动较多
-        [0, 2, 1, 4, 3],  # 较差的路径：多次穿越
-        [0, 2, 4, 1, 3],  # 最差的路径：大量交叉
+        [0, 3, 4, 1, 2],  # 较好的路径
+        [0, 1, 2, 3, 4],  # 一般的路径
+        [0, 2, 1, 4, 3],  # 较差的路径
+        [0, 2, 4, 1, 3],  # 最差的路径
     ]
     
-    # 将路径转换为状态张量
-    states_tensor = torch.tensor(paths, device=device).repeat(batch_size, 1)
+    # 创建正确形状的状态张量 [1, 4, problem_size]
+    states_tensor = torch.tensor(paths, device=device).unsqueeze(0)  # 添加batch维度
     states = env.states_from_tensor(states_tensor)
     
     # 计算奖励
-    rewards = env.reward(states)
+    if states.tensor.dim() == 2:
+        # 如果是2D张量，重塑为3D: [1, paths_count, problem_size]
+        reshaped_tensor = states.tensor.unsqueeze(0)
+        print(f"重塑states.tensor从{states.tensor.shape}到{reshaped_tensor.shape}")
+        distances = env._get_travel_distance(reshaped_tensor)
+    else:
+        # 已经是3D张量
+        distances = env._get_travel_distance(states.tensor)
+    
+    rewards = env.reward(states)  # 形状为 [1, 4]
     log_rewards = env.log_reward(states)
     
     print("\n1. Path Quality Analysis:")
@@ -58,14 +68,17 @@ def test_reward_calculation():
     print(f"Log reward range: [{log_rewards.min().item():.4f}, {log_rewards.max().item():.4f}]")
     
     # 计算路径长度
-    distances = env._get_travel_distance(states.tensor)
+    distances_flat = distances.reshape(-1)
+    rewards_flat = rewards.reshape(-1)
+    log_rewards_flat = log_rewards.reshape(-1)
+    
     print("\n2. Path Quality vs Rewards:")
     for i, path in enumerate(paths):
         print(f"\nPath {i + 1}:")
         print(f"  Route: {path}")
-        print(f"  Distance: {distances[i].item():.4f}")
-        print(f"  Reward: {rewards[i].item():.4f}")
-        print(f"  Log Reward: {log_rewards[i].item():.4f}")
+        print(f"  Distance: {distances_flat[i].item():.4f}")
+        print(f"  Reward: {rewards_flat[i].item():.4f}")
+        print(f"  Log Reward: {log_rewards_flat[i].item():.4f}")
     
     # 绘制解的可视化
     plt.figure(figsize=(15, 5))
@@ -94,7 +107,7 @@ def test_reward_calculation():
         # 添加返回起点的连线
         path_coords = np.vstack([path_coords, path_coords[0]])
         plt.plot(path_coords[:, 0], path_coords[:, 1], colors[i], 
-                label=f'Path {i+1} (D={distances[i].item():.2f})')
+                label=f'Path {i+1} (D={distances_flat[i].item():.2f})')
     
     plt.title('City Locations and Paths')
     plt.legend()
@@ -102,7 +115,8 @@ def test_reward_calculation():
     
     # 绘制奖励分布
     plt.subplot(122)
-    plt.bar(range(len(rewards)), rewards.cpu().numpy())
+    rewards_display = rewards.squeeze()  # 移除batch维度
+    plt.bar(range(len(rewards_display)), rewards_display.cpu().numpy())
     plt.title('Reward Distribution')
     plt.xlabel('Path Index')
     plt.ylabel('Reward Value')
@@ -111,6 +125,9 @@ def test_reward_calculation():
     plt.tight_layout()
     plt.savefig('pomo_test_results.png')
     plt.close()
+    
+    print(f"传入距离形状: {distances.shape}")
+    print(f"示例距离内容: {distances[0]}")  # 打印第一个批次的所有路径距离
     
     return env, rewards, log_rewards, distances
 
@@ -123,11 +140,6 @@ def test_state_transitions():
     3. 前向和后向转换的一致性
     """
     print("\n=== 测试状态转换 ===")
-    
-    # 创建小规模测试环境
-    problem_size = 4
-    batch_size = 2
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     
     env = TSPGFlowNetEnv(
         problem_size=problem_size,
@@ -202,12 +214,6 @@ def test_pomo_strategy():
     """
     print("\n=== 测试多起点策略 ===")
     
-    # 创建测试环境
-    problem_size = 5
-    batch_size = 1  # 使用1个batch进行测试
-    pomo_size = 4  # 使用4个城市作为起点
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    
     # 创建一个有明显最优解的问题实例
     city_coords = torch.tensor([
         [0.0, 0.0],  # 城市0：原点
@@ -263,8 +269,10 @@ def test_pomo_strategy():
         # 更新状态
         states.tensor[:, step] = next_cities
     
-    # 计算所有路径的距离和奖励
-    distances = env._get_travel_distance(states.tensor)  # [batch_size * pomo_size]
+    # 在test_pomo_strategy函数中调用_get_travel_distance前，重塑states.tensor
+    # 将
+    reshaped_tensor = states.tensor.view(batch_size, pomo_size, problem_size)
+    distances = env._get_travel_distance(reshaped_tensor)  # [batch_size, pomo_size]
     rewards = env.reward(states)  # [batch_size * pomo_size]
     
     # 重塑结果为 [batch_size, pomo_size]
@@ -302,7 +310,8 @@ def test_pomo_strategy():
     
     # 绘制奖励分布
     plt.subplot(122)
-    plt.bar(range(pomo_size), rewards[0].cpu().numpy())
+    rewards_flat = rewards.reshape(-1)
+    plt.bar(range(len(rewards_flat)), rewards_flat.cpu().numpy())
     plt.title('Reward Distribution Across Starting Points')
     plt.xlabel('Starting City')
     plt.ylabel('Reward Value')
