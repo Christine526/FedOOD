@@ -274,100 +274,65 @@ def setup_gflownet(env):
     
     return gflownet, sampler, optimizer
 
-def test_gflownet_training(env, gflownet, sampler, optimizer, n_iters=5):
+def test_gflownet_training():
     """测试GFlowNet训练过程"""
-    print("\n== 测试GFlowNet训练 ==")
+    print("\n=== 测试GFlowNet训练过程 ===")
     
-    # 简单训练循环
-    for i in range(n_iters):
-        print(f"\nIteration {i+1}/{n_iters}")
+    # 初始化环境和训练器
+    env = TSPGFlowNetEnv(
+        num_nodes=20,
+        batch_size=5,
+        pomo_size=4,
+        device=torch.device('cpu')
+    )
+    trainer = TSPTrainer(env)
+    
+    print("\n1. 开始训练循环")
+    for epoch in range(2):
+        print(f"\n第 {epoch + 1} 轮训练")
         
-        try:
-            # 采样轨迹
-            print("   - 采样轨迹...")
-            trajectories = sampler.sample_trajectories(
-                env=env, 
-                n=batch_size, 
-                save_logprobs=True,
-                include_backward=True  # 启用反向轨迹
-            )
+        # 训练阶段
+        for batch_idx in range(3):
+            print(f"\n批次 {batch_idx + 1}")
             
-            # 计算损失
-            print("   - 计算Trajectory Balance损失...")
-            optimizer.zero_grad()
-            
-            # 确保我们有有效的轨迹
-            if len(trajectories.states) == 0 or len(trajectories.actions) == 0:
-                print("   - 警告：没有有效的轨迹，跳过此次迭代")
+            # 获取一个批次的训练数据
+            batch = trainer._get_batch()
+            if batch is None:
+                print("   - 警告：获取批次失败")
                 continue
                 
-            # 手动计算前向和后向轨迹的概率
-            forward_logprobs = []
-            backward_logprobs = []
+            # 训练一个批次
+            lengths, rewards, loss = trainer._train_one_batch(batch)
             
-            # 计算前向轨迹概率
-            for state, action in zip(trajectories.states, trajectories.actions):
-                if state is not None and action is not None:
-                    dist = gflownet.pf.to_probability_distribution(state)
-                    log_prob = dist.log_prob(action.tensor)
-                    forward_logprobs.append(log_prob)
-            
-            # 确保我们有前向概率
-            if not forward_logprobs:
-                print("   - 警告：没有有效的前向概率，跳过此次迭代")
+            # 检查rewards是否有效
+            if rewards is None or rewards.numel() == 0:
+                print("   - 警告：rewards为空，跳过此次迭代")
                 continue
                 
-            # 将前向概率堆叠成张量
-            forward_logprobs = torch.stack(forward_logprobs, dim=1)
+            print(f"   - Rewards形状: {rewards.shape}")
+            print(f"   - Rewards值: {rewards}")
+            print(f"   - 平均路径长度: {lengths.mean().item():.4f}")
+            print(f"   - 损失: {loss.item():.4f}")
             
-            # 计算后向轨迹概率（如果可能）
-            if len(trajectories.states) > 1:
-                for state, action in zip(trajectories.states[1:], trajectories.actions[:-1]):
-                    if state is not None and action is not None:
-                        dist = gflownet.pb.to_probability_distribution(state)
-                        log_prob = dist.log_prob(action.tensor)
-                        backward_logprobs.append(log_prob)
-                
-                if backward_logprobs:
-                    backward_logprobs = torch.stack(backward_logprobs, dim=1)
+        # 评估阶段
+        print("\n评估阶段")
+        with torch.no_grad():
+            batch = trainer._get_batch()
+            if batch is not None:
+                terminating_states = trainer.env.run_episodes()
+                if terminating_states is not None:
+                    rewards = trainer.env.reward(terminating_states)
+                    if rewards is not None and rewards.numel() > 0:
+                        print(f"   - 评估Rewards形状: {rewards.shape}")
+                        print(f"   - 评估Rewards均值: {rewards.mean().item():.4f}")
+                    else:
+                        print("   - 警告：评估rewards为空或无效")
                 else:
-                    # 如果没有有效的后向概率，创建一个全零张量
-                    backward_logprobs = torch.zeros_like(forward_logprobs)
+                    print("   - 警告：terminating_states为空")
             else:
-                # 如果轨迹太短，创建一个全零张量
-                backward_logprobs = torch.zeros_like(forward_logprobs)
-            
-            # 计算总得分
-            rewards = env.reward(trajectories.terminating_states)
-            logZ = gflownet.logZ.squeeze()
-            
-            # 确保rewards不为零或正数
-            rewards = torch.clamp(rewards, max=-1e-8)
-            
-            scores = forward_logprobs.sum(dim=1) - backward_logprobs.sum(dim=1) - logZ - torch.log(-rewards)
-            
-            # 计算损失
-            loss = scores.pow(2).mean()
-            
-            print(f"   - 损失值: {loss.item():.6f}")
-            
-            # 反向传播
-            print("   - 反向传播...")
-            loss.backward()
-            optimizer.step()
-            
-            # 评估当前策略
-            with torch.no_grad():
-                eval_trajectories = sampler.sample_trajectories(env=env, n=batch_size)
-                rewards = env.reward(eval_trajectories.terminating_states)
-                mean_reward = rewards.mean().item()
-                print(f"   - 平均奖励: {mean_reward:.6f}")
-                
-        except Exception as e:
-            print(f"   - 警告：迭代过程中出现错误: {str(e)}")
-            continue
+                print("   - 警告：获取评估批次失败")
     
-    print("\n测试完成!")
+    print("\n测试完成")
 
 def test_tsp_env_adapter():
     """测试TSPEnvAdapter类的功能"""
@@ -454,4 +419,4 @@ if __name__ == "__main__":
     
     # 设置GFlowNet组件并测试训练
     gflownet, sampler, optimizer = setup_gflownet(env)
-    test_gflownet_training(env, gflownet, sampler, optimizer)
+    test_gflownet_training()

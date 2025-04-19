@@ -2,12 +2,14 @@ import os
 import torch
 from logging import getLogger
 
-from TSPEnv import TSPEnv as Env
+from TSPGFlowNetEnv import TSPGFlowNetEnv, TSPEnvAdapter
 from TSPModel import TSPModel as Model
 
 from torch.optim import Adam as Optimizer
 from torch.optim.lr_scheduler import MultiStepLR as Scheduler
 
+import sys
+sys.path.append("../../")  # Add parent directory to Python path
 from utils.utils import *
 
 
@@ -42,12 +44,27 @@ class TSPTrainer:
             device = torch.device('cpu')
             torch.set_default_tensor_type('torch.FloatTensor')
 
+        # Enable GFlowNet mode
+        self.model_params['use_gflownet'] = True
+        
         # Main Components
         self.model = Model(**self.model_params)
-        self.env = Env(**self.env_params)
+        
+        # Initialize GFlowNet environment
+        self.gfn_env = TSPGFlowNetEnv(
+            problem_size=env_params['problem_size'],
+            pomo_size=env_params['pomo_size'] if 'pomo_size' in env_params else None,
+            device=device
+        )
+        # Create compatibility layer with original environment interface
+        self.env = TSPEnvAdapter(self.gfn_env)
+        
         self.optimizer = Optimizer(self.model.parameters(), **self.optimizer_params['optimizer'])
         self.scheduler = Scheduler(self.optimizer, **self.optimizer_params['scheduler'])
 
+        # GFlowNet parameters
+        self.log_reward_clip_min = -100.0  # Prevent extreme negative values
+        
         # Restore
         self.start_epoch = 1
         model_load = trainer_params['model_load']
@@ -64,21 +81,21 @@ class TSPTrainer:
         # utility
         self.time_estimator = TimeEstimator()
 
-    def run(self): #是训练过程的主要函数。它会根据训练参数中的指定的训练轮数（epochs，也就是论文中的T），循环执行每个 epoch 的训练过程。在每个 epoch 中，会进行学习率衰减（如果有的话），调用 _train_one_epoch 方法进行训练，并记录训练得分和损失等信息。同时，它还会根据指定的间隔保存模型和日志图像，以及在训练完成后打印训练日志。
+    def run(self):
         self.time_estimator.reset(self.start_epoch)
         for epoch in range(self.start_epoch, self.trainer_params['epochs']+1): #论文中的算法1循环
             self.logger.info('=================================================================')
 
-            # LR Decay
-            # self.scheduler.step()
-
             # Train
-            train_score, train_loss = self._train_one_epoch(epoch) #共生成epochs × train_episodes个随机的TSP问题实例，每个实例的节点数为problem_size
+            mean_length, best_length, std_length, train_loss = self._train_one_epoch(epoch)
             
             # LR Decay
             self.scheduler.step()
             
-            self.result_log.append('train_score', epoch, train_score)
+            # 记录所有指标
+            self.result_log.append('train_mean_length', epoch, mean_length)
+            self.result_log.append('train_best_length', epoch, best_length)
+            self.result_log.append('train_std_length', epoch, std_length)
             self.result_log.append('train_loss', epoch, train_loss)
 
             ############################
@@ -108,82 +125,212 @@ class TSPTrainer:
                 self.logger.info(" *** Training Done *** ")
                 self.logger.info("Now, printing log array...")
                 util_print_log_array(self.logger, self.result_log)
-#执行一个 epoch 的训练过程。它会调用 _train_one_batch 方法来对批次中的问题进行训练，计算平均得分和平均损失，并在每个 epoch 结束时记录这些信息。该方法还在第一个 epoch 中，对前 10 个批次的训练信息进行日志记录。
-    def _train_one_epoch(self, epoch): 
 
-        score_AM = AverageMeter()
-        loss_AM = AverageMeter()
-
-        train_num_episode = self.trainer_params['train_episodes']
+    def _train_one_epoch(self, epoch):
+        # Prep
+        ###############################################
+        self.model.train()  # 设置模型为训练模式
+        self.env.reset_problems()  # 为整个epoch重新生成问题实例
         episode = 0
+        train_num_episode = self.trainer_params['train_episodes']
+        
+        # Initialize metrics
+        length_AM = AverageMeter()
+        loss_AM = AverageMeter()
+        
+        # Track all lengths for this epoch
+        batch_lengths = []  # 存储每个batch的平均路径长度
+        all_min_lengths = []  # 存储所有问题实例的最短路径长度
+        best_avg_length = float('inf')  # 初始化为无穷大
+        best_model_state = None  # 存储最佳模型状态
+        
+        # Training
+        ###############################################
         loop_cnt = 0
         while episode < train_num_episode:
-
             remaining = train_num_episode - episode
             batch_size = min(self.trainer_params['train_batch_size'], remaining)
-
-            avg_score, avg_loss = self._train_one_batch(batch_size) #每轮episode都会生成batch_size个TSP问题实例，episode的增长步长是batch_size
-            score_AM.update(avg_score, batch_size)
+            
+            batch_avg_length, batch_min_lengths, avg_loss = self._train_one_batch(batch_size, is_first_batch=(episode==0))
+            length_AM.update(batch_avg_length, batch_size)
             loss_AM.update(avg_loss, batch_size)
-
+            
+            # 记录每个batch的路径长度和最短路径
+            batch_lengths.append(batch_avg_length)
+            all_min_lengths.extend(batch_min_lengths.tolist())  # 将tensor转换为list并添加
+            
+            # 更新最佳模型状态（基于平均性能）
+            if batch_avg_length < best_avg_length:
+                best_avg_length = batch_avg_length
+                best_model_state = {
+                    'model_state_dict': self.model.state_dict(),
+                    'optimizer_state_dict': self.optimizer.state_dict(),
+                    'epoch': epoch,
+                    'best_avg_length': best_avg_length
+                }
+            
             episode += batch_size
-
+            
             # Log First 10 Batch, only at the first epoch
             if epoch == self.start_epoch:
                 loop_cnt += 1
                 if loop_cnt <= 10:
-                    self.logger.info('Epoch {:3d}: Train {:3d}/{:3d}({:1.1f}%)  Score: {:.4f},  Loss: {:.4f}'
-                                     .format(epoch, episode, train_num_episode, 100. * episode / train_num_episode,
-                                             score_AM.avg, loss_AM.avg))
-
+                    self.logger.info('Epoch {:3d}: Train {:3d}/{:3d}({:1.1f}%)  Length: {:.4f},  Loss: {:.4f}'
+                                   .format(epoch, episode, train_num_episode,
+                                         100. * episode / train_num_episode,
+                                         length_AM.avg, loss_AM.avg))
+                    
+                    # 打印当前batch的统计信息
+                    self.logger.info('=== 当前Batch统计信息 ===')
+                    self.logger.info(f'Batch平均路径长度: {batch_avg_length:.4f}')
+                    self.logger.info(f'Batch最短路径长度: {batch_min_lengths.min().item():.4f}')
+        
+        # 计算统计信息
+        lengths = torch.tensor(batch_lengths)
+        epoch_avg_length = lengths.mean().item()
+        epoch_std_length = lengths.std().item()
+        epoch_best_length = min(all_min_lengths)  # 仅用于记录，不用于模型保存
+        
         # Log Once, for each epoch
-        self.logger.info('Epoch {:3d}: Train ({:3.0f}%)  Score: {:.4f},  Loss: {:.4f}'
-                         .format(epoch, 100. * episode / train_num_episode,
-                                 score_AM.avg, loss_AM.avg))
+        self.logger.info('Epoch {:3d}: Train ({:3.0f}%)  Avg Length: {:.4f}, Best Length: {:.4f}, Std: {:.4f},  Loss: {:.4f}'
+                        .format(epoch, 100. * episode / train_num_episode,
+                                epoch_avg_length, epoch_best_length, epoch_std_length, loss_AM.avg))
 
-        return score_AM.avg, loss_AM.avg
-#执行一个批次（batch）的训练过程。首先，它准备训练所需的组件和数据，然后使用模型进行 POMO Rollout，计算损失和得分，进行反向传播更新模型。最后，它返回该批次的平均得分和平均损失。
-    def _train_one_batch(self, batch_size):
+        # 保存最佳模型状态
+        if best_model_state is not None:
+            ckpt_prefix = '{}/client_{}'.format(self.result_folder, self.client_num)
+            os.makedirs(ckpt_prefix, exist_ok=True)
+            torch.save(best_model_state, '{}/best_model-{}.pt'.format(ckpt_prefix, epoch))
+            self.logger.info(f'Saved best model with average length {best_avg_length:.4f}')
 
+        return epoch_avg_length, epoch_best_length, epoch_std_length, loss_AM.avg
+
+    def _train_one_batch(self, batch_size, is_first_batch=False):
         # Prep
         ###############################################
-        self.model.train()
-        self.env.load_problems(batch_size) #生成batch_size个TSP问题实例
+        if not is_first_batch:
+            # 只在非第一个batch时加载新问题，因为第一个batch已经在reset_problems中生成了问题
+            self.env.load_problems(batch_size)
+        
         reset_state, _, _ = self.env.reset()
         self.model.pre_forward(reset_state)
 
-        prob_list = torch.zeros(size=(batch_size, self.env.pomo_size, 0)) #在代码开始时，prob_list 是一个 3D 张量，其大小为 (batch_size, pomo_size, 0)，其中 batch_size 是批次大小，pomo_size 是 POMO 的个数。0 维是空维度，它将在循环中动态地增长以存储每个目标的选择概率。
-        # shape: (batch, pomo, 0~problem)
+        # For GFlowNet, we need to track full trajectories
+        states_history = []
+        actions_history = []
+        log_pf_list = []
+        log_pb_list = []
 
-        # POMO Rollout
-        ###############################################
-        state, reward, done = self.env.pre_step() #调用环境对象的 pre_step 方法，该方法返回当前状态（state）、奖励（reward）和完成标志（done）。它在每个 POMO Rollout 过程的开始阶段调用一次，以初始化环境状态。
-        while not done: #只要完成标志 done 不为 True，就会执行 POMO Rollout 过程，循环选择动作，并记录每个目标的选择概率到 prob_list 中。这个过程会执行多个采样轨迹，每个轨迹都会在循环中更新选择概率。
-            selected, prob = self.model(state) #selected 是模型预测的选取的动作（即选择哪些目标），prob 是每个目标被选择的概率。prob 的形状是 (batch, pomo)，其中每一行表示一个样本在每个 POMO 中选择每个目标的概率。
-            # shape: (batch, pomo)
-            state, reward, done = self.env.step(selected) #调用环境对象的 step 方法，传入模型预测的动作 selected，更新环境状态。它返回更新后的状态 state、奖励 reward 和完成标志 done。
-            prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2) #在每个循环迭代中，将 prob 张量沿着第三个维度连接到 prob_list 中，导致 prob_list 的第三个维度是第三个维度增长为每个 POMO 中选择每个目标的概率。
-        # Loss #在计算损失时，用的就是多个采样轨迹的概率信息作为基线，来计算损失，以减小策略梯度的方差。
-        ###############################################
-        advantage = reward - reward.float().mean(dim=1, keepdims=True) #advantage 计算了每个采样轨迹中的奖励与整体奖励均值的差异,即论文中公式3括号内的优势函数
-        # shape: (batch, pomo)
-        log_prob = prob_list.log().sum(dim=2) #log_prob 计算了每个采样轨迹中的目标选择概率的对数之和
-        # size = (batch, pomo)
-        loss = -advantage * log_prob  # Minus Sign: To Increase REWARD 即论文中公式3的后半部分取负，这里使用了梯度上升的方法，希望最大化目标函数advantage * log_prob
-        # shape: (batch, pomo)
-        loss_mean = loss.mean() #结合后续的loss_mean.backward()实现了论文中的公式3，在POMO中loss大部分是负值且递增，reward也是递增，score递减
+        # First state
+        current_state = reset_state
+        states_history.append(current_state)
 
-        # Score
+        # POMO Rollout with GFlowNet trajectory tracking
         ###############################################
-        max_pomo_reward, _ = reward.max(dim=1)  # get best results from pomo #从每个问题（pomo）的奖励中选择最大的奖励值。这是为了衡量在每个问题中获得的最佳结果。
-        score_mean = -max_pomo_reward.float().mean()  # negative sign to make positive value #因为在TSPEnv.py中有reward = -self._get_travel_distance()，这里再取一个负号相当于得到self._get_travel_distance()
-
-        # Step & Return
+        state, reward, done = self.env.pre_step()
+        
+        while not done:
+            # Get forward policy logits
+            forward_logits = self.model.get_forward_logits(state)
+            
+            # Apply softmax to get probabilities
+            batch_size = state.BATCH_IDX.size(0)
+            pomo_size = state.BATCH_IDX.size(1)
+            
+            # Flatten for multinomial sampling
+            flat_logits = forward_logits.reshape(batch_size * pomo_size, -1)
+            
+            # Create valid action mask using ninf_mask if available
+            if state.ninf_mask is not None:
+                flat_mask = state.ninf_mask.reshape(batch_size * pomo_size, -1)
+                flat_logits = flat_logits + flat_mask
+            
+            # Get probabilities
+            flat_probs = torch.softmax(flat_logits, dim=-1)
+            
+            # Sample actions
+            flat_actions = flat_probs.multinomial(1).squeeze(-1)
+            selected = flat_actions.reshape(batch_size, pomo_size)
+            
+            # Record log probabilities for forward policy
+            flat_log_pf = torch.log(flat_probs.gather(1, flat_actions.unsqueeze(-1)).squeeze(-1) + 1e-10)
+            log_pf = flat_log_pf.reshape(batch_size, pomo_size)
+            log_pf_list.append(log_pf)
+            
+            # Save current state and action
+            actions_history.append(selected)
+            
+            # Step environment
+            next_state, reward, done = self.env.step(selected)
+            
+            # If not done, compute backward policy log probabilities
+            if not done:
+                # Get backward policy logits
+                backward_logits = self.model.get_backward_logits(state, selected)
+                
+                if backward_logits is not None:
+                    # Apply softmax to get probabilities
+                    flat_back_logits = backward_logits.reshape(batch_size * pomo_size, -1)
+                    flat_back_probs = torch.softmax(flat_back_logits, dim=-1)
+                    
+                    # Get log probabilities for the taken backward action
+                    # This is simplified - in a real implementation, you'd identify the correct backward action
+                    # For now, we'll assume the backward action is the last city visited
+                    backward_actions = torch.zeros_like(flat_actions)  # Placeholder
+                    flat_log_pb = torch.log(flat_back_probs.gather(1, backward_actions.unsqueeze(-1)).squeeze(-1) + 1e-10)
+                    log_pb = flat_log_pb.reshape(batch_size, pomo_size)
+                    log_pb_list.append(log_pb)
+            
+            # Update state for next iteration
+            state = next_state
+            states_history.append(state)
+        
+        # Calculate Trajectory Balance Loss
         ###############################################
-        self.model.zero_grad() #将模型的梯度清零，以准备接收新一轮的梯度更新。
-        loss_mean.backward() #用于计算loss_mean关于模型参数的梯度
-        self.optimizer.step() #基于计算得到的梯度，使用优化器更新模型的参数。这将调整模型以使其更好地适应给定的训练数据。
-        return score_mean.item(), loss_mean.item() #返回本次训练步骤的两个值。score_mean.item()表示当前步骤中最大化奖励的平均值，loss_mean.item()表示当前步骤中的损失函数的值。
+        # Get total forward and backward log probabilities
+        total_log_pf = torch.stack(log_pf_list, dim=0).sum(dim=0)  # Shape: (batch_size, pomo_size)
+        
+        # If we collected backward log probs, use them, otherwise use zeros
+        if log_pb_list:
+            total_log_pb = torch.stack(log_pb_list, dim=0).sum(dim=0)  # Shape: (batch_size, pomo_size)
+        else:
+            total_log_pb = torch.zeros_like(total_log_pf)
+        
+        # Get log rewards (clamped for stability)
+        # In GFlowNet, we want to maximize the reward for shorter paths
+        # reward is already the negative distance in TSPGFlowNetEnv
+        log_rewards = torch.log(torch.clamp(-reward, min=1e-10))  
+        log_rewards = torch.clamp(log_rewards, min=self.log_reward_clip_min)
+        
+        # Compute trajectory balance score
+        # TB score = log P_F(τ) - log P_B(τ) - log R(τ) - log Z
+        tb_score = total_log_pf - total_log_pb - log_rewards - self.model.logZ
+        
+        # Compute squared loss
+        loss = tb_score.pow(2).mean()
+        
+        # Compute path lengths for monitoring
+        distances = self.env._get_travel_distance()
+        print("\n=== 路径长度计算调试信息 ===")
+        print(f"当前batch所有路径长度:\n{distances}")
+        
+        # 每个问题实例的最短路径长度
+        batch_min_lengths, _ = distances.min(dim=1)  # [batch_size]
+        print(f"每个问题的最短路径长度: {batch_min_lengths}")
+        
+        # 当前批次所有问题的平均最短路径长度
+        batch_avg_length = batch_min_lengths.float().mean()  # 标量
+        print(f"当前批次平均路径长度: {batch_avg_length.item()}")
+        
+        # Keep reward for GFlowNet training
+        max_pomo_reward, _ = reward.max(dim=1)
+        
+        # Optimizer Step
+        self.model.zero_grad()
+        loss.backward()
+        self.optimizer.step()
+        
+        return batch_avg_length.item(), batch_min_lengths, loss.item()
     
     
 

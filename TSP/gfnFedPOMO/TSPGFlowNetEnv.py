@@ -3,6 +3,7 @@ import torch
 from gfn.env import DiscreteEnv
 from gfn.states import DiscreteStates
 from gfn.actions import Actions
+from TSProblemDef import get_random_problems
 
 class TSPStates(DiscreteStates):
     """TSP问题的状态表示
@@ -112,7 +113,6 @@ class TSPGFlowNetEnv(DiscreteEnv):
                                f"但得到了{self.city_coords.shape[1]}")
         else:
             # 生成batch_size个问题实例
-            from TSProblemDef import get_random_problems
             self.city_coords = get_random_problems(batch_size, problem_size, 
                                                  distribution=distribution).to(device)
             
@@ -269,6 +269,48 @@ class TSPGFlowNetEnv(DiscreteEnv):
                 
         return new_states
     
+    def _get_travel_distance(self, tours: torch.Tensor) -> torch.Tensor:
+        """计算路径的总长度
+        
+        Args:
+            tours: 路径张量，形状为[batch_size, pomo_size, problem_size]
+            如果输入是[batch_size, problem_size]，会自动扩展为[batch_size, 1, problem_size]
+            
+        Returns:
+            路径长度张量，形状为[batch_size, pomo_size]
+            对于每个batch中的问题，计算从pomo_size个不同起点出发得到的路径长度
+        """
+        # 确保输入是3D张量 [batch_size, pomo_size, problem_size]
+        if tours.dim() == 2:
+            tours = tours.unsqueeze(1)  # [batch_size, 1, problem_size]
+            
+        batch_size, curr_pomo_size, problem_size = tours.shape
+        device = tours.device
+        
+        # 获取按照路径顺序排列的城市坐标
+        coords_batch = torch.zeros((batch_size, curr_pomo_size, problem_size, 2), device=device)
+        
+        # city_coords的形状为[batch_size, problem_size, 2]
+        for i in range(batch_size):
+            # 确保索引在有效范围内
+            batch_idx = i % self.city_coords.shape[0]
+            # 检查tours中的值是否在有效范围内
+            if (tours[i] >= 0).any() and (tours[i] < self.problem_size).all():
+                coords_batch[i] = self.city_coords[batch_idx][tours[i]]
+            else:
+                print(f"Warning: Invalid tour indices in batch {i}: {tours[i]}")
+                
+        # 计算相邻城市间的距离
+        dists = torch.norm(coords_batch[:, :, 1:] - coords_batch[:, :, :-1], p=2, dim=3)
+        
+        # 计算从最后一个城市回到第一个城市的距离
+        loop_dists = torch.norm(coords_batch[:, :, 0] - coords_batch[:, :, -1], p=2, dim=2)
+        
+        # 计算总距离 [batch_size, pomo_size]
+        total_dists = dists.sum(dim=2) + loop_dists
+        
+        return total_dists
+
     def convert_tsp_reward(self, distances: torch.Tensor, alpha: float = 5.0, base: float = 2.0) -> torch.Tensor:
         """将TSP的路径长度转换为GFlowNet可用的正值奖励
         
@@ -291,7 +333,7 @@ class TSPGFlowNetEnv(DiscreteEnv):
         batch_size = distances.size(0) // self.pomo_size
         distances = distances.view(batch_size, self.pomo_size)
             
-        print("\n=== 调试信息 ===")
+        print("\n=== 奖励计算调试信息 ===")
         print(f"原始距离: {distances.reshape(-1)}")
         print(f"距离张量形状: {distances.shape}")
         print(f"每个问题实例的路径数量: {self.pomo_size}")
@@ -350,40 +392,6 @@ class TSPGFlowNetEnv(DiscreteEnv):
         rewards = self.reward(final_states)
         # 由于rewards已经是正值，直接取对数
         return torch.log(rewards)
-    
-    def _get_travel_distance(self, tours: torch.Tensor) -> torch.Tensor:
-        """计算路径的总长度
-        
-        Args:
-            tours: 路径张量，形状为[batch_size, problem_size] 或 [batch_size, pomo_size, problem_size]
-            
-        Returns:
-            路径长度张量，形状为[batch_size, pomo_size]
-        """
-        # 确保输入是3D张量
-        if tours.dim() == 2:
-            tours = tours.unsqueeze(1)  # [batch_size, 1, problem_size]
-            
-        batch_size, pomo_size, problem_size = tours.shape
-        device = tours.device
-        
-        # 获取按照路径顺序排列的城市坐标
-        coords_batch = torch.zeros((batch_size, pomo_size, problem_size, 2), device=device)
-        
-        # city_coords的形状为[batch_size, problem_size, 2]
-        for i in range(batch_size):
-            # 确保索引在有效范围内
-            batch_idx = i % self.city_coords.shape[0]
-            coords_batch[i] = self.city_coords[batch_idx][tours[i]]
-            
-        # 计算相邻城市间的距离
-        dists = torch.norm(coords_batch[:, :, 1:] - coords_batch[:, :, :-1], p=2, dim=3)
-        
-        # 计算从最后一个城市回到第一个城市的距离
-        loop_dists = torch.norm(coords_batch[:, :, 0] - coords_batch[:, :, -1], p=2, dim=2)
-        
-        # 返回总距离 [batch_size, pomo_size]
-        return dists.sum(dim=2) + loop_dists
 
 class TSPEnvAdapter:
     """适配器类，使TSPGFlowNetEnv兼容原始FedPOMO接口"""
@@ -393,6 +401,7 @@ class TSPEnvAdapter:
         self.problem_size = gfn_env.problem_size
         self.pomo_size = gfn_env.pomo_size
         self.batch_size = gfn_env.batch_size
+        self.distribution = getattr(gfn_env, 'distribution', 'uniform')  # 获取GFlowNet环境的分布类型，默认为uniform
         
         # 创建索引
         self.BATCH_IDX = torch.arange(self.batch_size)[:, None].expand(self.batch_size, self.pomo_size)
@@ -406,7 +415,15 @@ class TSPEnvAdapter:
         self.problems = gfn_env.city_coords
         
     def load_problems(self, batch_size, aug_factor=1):
-        """加载问题实例"""
+        """加载问题实例
+        
+        Args:
+            batch_size: 批次大小
+            aug_factor: 数据增强因子，默认为1（不增强）
+            
+        Note:
+            使用与GFlowNet环境相同的分布类型生成问题
+        """
         if aug_factor > 1:
             if aug_factor == 8:
                 from TSProblemDef import augment_xy_data_by_8_fold
@@ -416,6 +433,12 @@ class TSPEnvAdapter:
                 raise NotImplementedError
         else:
             self.batch_size = batch_size
+            # 重新生成问题实例，使用与GFlowNet环境相同的分布
+            self.problems = get_random_problems(
+                batch_size=batch_size,
+                problem_size=self.problem_size,
+                distribution=self.distribution  # 使用保存的分布类型
+            ).to(self.problems.device)
             
         # 更新索引
         self.BATCH_IDX = torch.arange(self.batch_size)[:, None].expand(self.batch_size, self.pomo_size)
@@ -482,16 +505,25 @@ class TSPEnvAdapter:
         return self.step_state, reward, done
     
     def _get_travel_distance(self):
-        """计算旅行距离"""
-        gathering_index = self.selected_node_list.unsqueeze(3).expand(
-            self.batch_size, -1, self.problem_size, 2
-        )
-        seq_expanded = self.problems[:, None, :, :].expand(
-            self.batch_size, self.pomo_size, self.problem_size, 2
-        )
+        """计算旅行距离，使用GFlowNet环境的距离计算函数"""
+        # 将selected_node_list重塑为GFlowNet环境期望的格式
+        tours = self.selected_node_list  # [batch_size, pomo_size, problem_size]
+        return self.gfn_env._get_travel_distance(tours)
+    
+    def reset_problems(self):
+        """重新生成新的问题实例"""
+        # 使用当前的batch_size重新生成问题，保持与GFlowNet环境相同的分布
+        self.problems = get_random_problems(
+            batch_size=self.batch_size,
+            problem_size=self.problem_size,
+            distribution=self.distribution  # 使用保存的分布类型
+        ).to(self.problems.device)
         
-        ordered_seq = seq_expanded.gather(dim=2, index=gathering_index)
-        rolled_seq = ordered_seq.roll(dims=2, shifts=-1)
-        segment_lengths = ((ordered_seq-rolled_seq)**2).sum(3).sqrt()
+        # 更新GFlowNet环境的城市坐标
+        self.gfn_env.city_coords = self.problems
         
-        return segment_lengths.sum(2)
+        # 重置状态
+        self.selected_count = None
+        self.current_node = None
+        self.selected_node_list = None
+        self.step_state = None

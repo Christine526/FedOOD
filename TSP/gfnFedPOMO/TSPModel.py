@@ -1,4 +1,3 @@
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -9,17 +8,33 @@ class TSPModel(nn.Module): #是整个模型的主要类。它包含了编码器�
     def __init__(self, **model_params): #初始化模型，创建编码器和解码器的实例。encoded_nodes 是编码器对输入问题进行编码得到的节点表示。
         super().__init__()
         self.model_params = model_params
+        self.use_gflownet = model_params.get('use_gflownet', False)  # Add flag for GFlowNet mode
 
         self.encoder = TSP_Encoder(**model_params) #在模型初始化时，创建了一个名为 encoder 的成员变量，它是一个 TSP_Encoder 类的实例。TSP_Encoder 是模型的编码器部分，用于将问题数据进行嵌入。TSP_Encoder 的初始化参数来自 model_params。
-        self.decoder = TSP_Decoder(**model_params) #类似地，创建了一个名为 decoder 的成员变量，它是一个 TSP_Decoder 类的实例。TSP_Decoder 是模型的解码器部分，用于生成问题的解决方案。同样，TSP_Decoder 的初始化参数来自 model_params。
+        self.decoder = TSP_Decoder(**model_params)  # Forward policy (PF)
+        if self.use_gflownet:
+            self.backward_decoder = TSP_BackwardDecoder(**model_params)  # Backward policy (PB)
+            self.logZ = nn.Parameter(torch.tensor(0.0))  # Only needed for GFlowNet
         self.encoded_nodes = None #是一个用于存储编码器输出的变量，初始值设置为 None。在 pre_forward 阶段，会将编码器的输出赋值给这个变量。
         # shape: (batch, problem, EMBEDDING_DIM)
-
-    def pre_forward(self, reset_state): #在每个 epoch 开始前进行预处理，通过编码器对输入问题进行编码，将编码结果存储在 encoded_nodes 中。
+        
+    def pre_forward(self, reset_state):
+        """在每个 epoch 开始前进行预处理，通过编码器对输入问题进行编码，将编码结果存储在 encoded_nodes 中。"""
         self.encoded_nodes = self.encoder(reset_state.problems)
-        # shape: (batch, problem, EMBEDDING_DIM) # batch：表示批次大小，即在一个训练批次中有多少个样本。problem：表示问题的数量，用于表示批次中问题的总数量。EMBEDDING_DIM：表示嵌入维度，即每个问题或节点的嵌入向量的维度。
+        # shape: (batch, problem, EMBEDDING_DIM)
+        
+        # 首先设置kv
         self.decoder.set_kv(self.encoded_nodes)
-#是模型的前向传播方法，用于计算模型的输出。它接受一个名为 state 的参数，该参数包含了当前状态信息。在前向传播中，根据当前状态判断是否为第一个动作，如果是，则直接选取所有可能的动作并赋予均等的概率，然后为解码器初始化一个信息。如果不是第一个动作，则根据解码器生成当前状态下的动作概率分布，然后根据不同的模式（训练或评估）进行采样或选择动作。
+        if self.use_gflownet and hasattr(self, 'backward_decoder'):
+            self.backward_decoder.set_kv(self.encoded_nodes)
+            
+        # 然后设置q1
+        # 对于初始状态，我们使用第一个节点的编码作为q1
+        first_node_encoding = self.encoded_nodes[:, 0:1, :]  # 取第一个节点 [batch, 1, embedding_dim]
+        self.decoder.set_q1(first_node_encoding)
+        if self.use_gflownet and hasattr(self, 'backward_decoder'):
+            self.backward_decoder.set_q1(first_node_encoding)
+
     def forward(self, state): 
         batch_size = state.BATCH_IDX.size(0)
         pomo_size = state.BATCH_IDX.size(1)
@@ -31,6 +46,8 @@ class TSPModel(nn.Module): #是整个模型的主要类。它包含了编码器�
             encoded_first_node = _get_encoding(self.encoded_nodes, selected) #使用 _get_encoding 函数来获取编码后的首个节点表示。
             # shape: (batch, pomo, embedding) # pomo即pomo_size，表示在解码器中同时处理的问题的数量。
             self.decoder.set_q1(encoded_first_node) #encoded_first_node 是经过编码器编码后的第一个节点的表示。在解码过程的第一个动作中，模型需要一个初始的查询向量，以便在生成第一个动作时聚焦于问题的起始状态。
+            if self.use_gflownet and hasattr(self, 'backward_decoder'):
+                self.backward_decoder.set_q1(encoded_first_node)
 
         else: #如果不是第一个动作，则根据解码器生成当前状态下的动作概率分布，然后根据不同的模式（训练或评估）进行采样或选择动作。 
             encoded_last_node = _get_encoding(self.encoded_nodes, state.current_node)
@@ -58,6 +75,45 @@ class TSPModel(nn.Module): #是整个模型的主要类。它包含了编码器�
 
 
         return selected, prob
+
+    def get_forward_logits(self, state):
+        """Get forward policy logits for GFlowNet"""
+        if state.current_node is None:
+            # For initial state, initialize logits with small random values
+            batch_size = state.BATCH_IDX.size(0)
+            pomo_size = state.BATCH_IDX.size(1)
+            problem_size = self.model_params['problem_size']
+            
+            # Create random logits for all possible first actions
+            logits = torch.randn(batch_size, pomo_size, problem_size, 
+                               device=state.BATCH_IDX.device) * 0.1
+            
+            # Apply mask for invalid actions (can't visit cities outside problem size)
+            mask = torch.arange(problem_size, device=logits.device)[None, None, :].expand(batch_size, pomo_size, -1)
+            mask = (mask >= problem_size)
+            logits = torch.where(mask, torch.tensor(-1e9, device=logits.device), logits)
+            
+            return logits
+        else:
+            encoded_last_node = _get_encoding(self.encoded_nodes, state.current_node)
+            logits = self.decoder.get_logits(encoded_last_node, ninf_mask=state.ninf_mask)
+            return logits
+    
+    def get_backward_logits(self, state, next_node=None):
+        """Get backward policy logits for GFlowNet"""
+        if next_node is None or state.current_node is None:
+            # If at initial state or no next node provided, backward policy is not applicable
+            return None
+        
+        encoded_current_node = _get_encoding(self.encoded_nodes, state.current_node)
+        encoded_next_node = _get_encoding(self.encoded_nodes, next_node)
+        
+        # 确保在每次调用时都设置q1
+        if hasattr(self, 'backward_decoder'):
+            self.backward_decoder.set_q1(encoded_current_node)
+            logits = self.backward_decoder(encoded_current_node, encoded_next_node)
+            return logits
+        return None
 
 
 def _get_encoding(encoded_nodes, node_index_to_pick):
@@ -224,6 +280,111 @@ class TSP_Decoder(nn.Module): #是译码器类，根据输入状态和已编码�
         # shape: (batch, pomo, problem)
 
         return probs
+    
+    def get_logits(self, encoded_last_node, ninf_mask):
+        """Return logits instead of probabilities for GFlowNet"""
+        head_num = self.model_params['head_num']
+
+        q_last = reshape_by_heads(self.Wq_last(encoded_last_node), head_num=head_num)
+        
+        # 如果q_first未初始化，使用当前节点初始化
+        if self.q_first is None:
+            self.set_q1(encoded_last_node)
+            
+        q = self.q_first + q_last
+
+        out_concat = multi_head_attention(q, self.k, self.v, rank3_ninf_mask=ninf_mask)
+        mh_atten_out = self.multi_head_combine(out_concat)
+
+        score = torch.matmul(mh_atten_out, self.single_head_key)
+        sqrt_embedding_dim = self.model_params['sqrt_embedding_dim']
+        logit_clipping = self.model_params['logit_clipping']
+
+        score_scaled = score / sqrt_embedding_dim
+        score_clipped = logit_clipping * torch.tanh(score_scaled)
+        logits = score_clipped + ninf_mask
+
+        return logits
+
+
+class TSP_BackwardDecoder(nn.Module):
+    """Backward policy decoder for GFlowNet"""
+    def __init__(self, **model_params):
+        super().__init__() 
+        self.model_params = model_params
+        embedding_dim = self.model_params['embedding_dim']
+        head_num = self.model_params['head_num']
+        qkv_dim = self.model_params['qkv_dim']
+
+        self.Wq_first = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wq_last = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wq_next = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wk = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+        self.Wv = nn.Linear(embedding_dim, head_num * qkv_dim, bias=False)
+
+        self.multi_head_combine = nn.Linear(head_num * qkv_dim, embedding_dim)
+        self.final_projection = nn.Linear(embedding_dim, embedding_dim)
+
+        self.k = None  # saved key, for multi-head attention
+        self.v = None  # saved value, for multi-head_attention
+        self.single_head_key = None  # saved, for single-head attention
+        self.q_first = None  # saved q1, for multi-head attention
+
+    def set_kv(self, encoded_nodes):
+        # encoded_nodes.shape: (batch, problem, embedding)
+        head_num = self.model_params['head_num']
+
+        self.k = reshape_by_heads(self.Wk(encoded_nodes), head_num=head_num)
+        self.v = reshape_by_heads(self.Wv(encoded_nodes), head_num=head_num)
+        self.single_head_key = encoded_nodes.transpose(1, 2)
+
+    def set_q1(self, encoded_q1):
+        # encoded_q.shape: (batch, n, embedding)  # n can be 1 or pomo
+        head_num = self.model_params['head_num']
+        self.q_first = reshape_by_heads(self.Wq_first(encoded_q1), head_num=head_num)
+
+    def forward(self, encoded_current_node, encoded_next_node):
+        """Backward policy computes probability of going from current to previous state"""
+        # encoded_current_node.shape: (batch, pomo, embedding)
+        # encoded_next_node.shape: (batch, pomo, embedding)
+        
+        head_num = self.model_params['head_num']
+        
+        # Process current node state
+        q_last = reshape_by_heads(self.Wq_last(encoded_current_node), head_num=head_num)
+        
+        # Process next node information
+        q_next = reshape_by_heads(self.Wq_next(encoded_next_node), head_num=head_num)
+        
+        # Combine current and next information
+        q = self.q_first + q_last + q_next
+        
+        # Multi-head attention
+        out_concat = multi_head_attention(q, self.k, self.v)
+        mh_atten_out = self.multi_head_combine(out_concat)
+        
+        # Final projection
+        projected = self.final_projection(mh_atten_out)
+        
+        # Calculate scores for possible previous states
+        score = torch.matmul(projected, self.single_head_key)
+        
+        sqrt_embedding_dim = self.model_params['sqrt_embedding_dim']
+        logit_clipping = self.model_params['logit_clipping']
+        
+        score_scaled = score / sqrt_embedding_dim
+        score_clipped = logit_clipping * torch.tanh(score_scaled)
+        
+        # Create mask for valid backward actions
+        # This is a simplified version - in practice you'll need proper masking
+        problem_size = self.model_params['problem_size']
+        batch_size = encoded_current_node.size(0)
+        pomo_size = encoded_current_node.size(1)
+        
+        backward_mask = torch.zeros(batch_size, pomo_size, problem_size, device=encoded_current_node.device)
+        
+        # Return logits with mask
+        return score_clipped + backward_mask
 
 
 ########################################
