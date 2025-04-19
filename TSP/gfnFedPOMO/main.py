@@ -171,6 +171,9 @@ def federated_train(num_clients, global_model, env_params, model_params, optimiz
             for key, value in gflownet_params.items():
                 local_trainer_params[key] = value
             
+            # 添加当前通信轮次信息
+            local_trainer_params['current_round'] = round + 1
+            
             trainer = Trainer(env_params=client_env_params,
                               model_params=model_params,
                               optimizer_params=optimizer_params,
@@ -274,7 +277,7 @@ def main():
     result_folder = get_result_folder()
     run_log_path = '{}/run_log'.format(result_folder)
     client_data = parse_log_data(run_log_path)
-    plot_scores_and_losses(client_data, result_folder)
+    plot_scores_and_losses(client_data, result_folder, num_rounds)
     
     # 绘制logZ变化图
     logz_file = os.path.join(result_folder, 'logZ_values.txt')

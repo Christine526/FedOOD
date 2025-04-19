@@ -35,6 +35,20 @@ class TSPTrainer:
         self.result_folder = get_result_folder()
         self.result_log = LogData()
         self.client_num = client_num
+        
+        # 初始化全局最佳模型记录
+        self.global_best_avg_length = float('inf')
+        self.global_best_epoch = None
+        self.global_best_model_state = None
+        
+        # 获取当前通信轮次，如果在trainer_params中提供的话
+        self.current_round = trainer_params.get('current_round', 1)
+        
+        # 检查是否有之前轮次的最佳模型，并加载其性能指标
+        self.client_best_avg_length = float('inf')
+        self.client_best_round = None
+        self.client_best_epoch = None
+        self.load_previous_best_model_info()
 
         # cuda
         USE_CUDA = self.trainer_params['use_cuda']
@@ -100,13 +114,68 @@ class TSPTrainer:
         # utility
         self.time_estimator = TimeEstimator()
 
+    def load_previous_best_model_info(self):
+        """加载之前轮次的最佳模型信息，以便与当前轮次进行比较"""
+        if self.current_round <= 1:
+            # 第一轮通信，不需要加载
+            return
+            
+        ckpt_prefix = '{}/client_{}'.format(self.result_folder, self.client_num)
+        if not os.path.exists(ckpt_prefix):
+            # 客户端目录不存在，可能是第一次运行
+            return
+            
+        # 查找所有以best_model开头的文件
+        best_model_files = []
+        for file in os.listdir(ckpt_prefix):
+            if file.startswith('best_model-'):
+                best_model_files.append(file)
+                
+        if not best_model_files:
+            # 没有找到best_model文件
+            return
+            
+        # 获取所有模型文件的性能信息
+        best_avg_length = float('inf')
+        best_round = None
+        best_epoch = None
+        
+        for file in best_model_files:
+            try:
+                # 从文件名解析信息 (best_model-{round}-{epoch}.pt)
+                parts = file[:-3].split('-')  # 去掉.pt并分割
+                if len(parts) >= 3:
+                    round_num = int(parts[1])
+                    epoch_num = int(parts[2])
+                    
+                    # 尝试加载模型以获取性能指标
+                    model_path = os.path.join(ckpt_prefix, file)
+                    if os.path.exists(model_path):
+                        model_data = torch.load(model_path, map_location='cpu')
+                        if 'best_avg_length' in model_data:
+                            avg_length = model_data['best_avg_length']
+                            
+                            if avg_length < best_avg_length:
+                                best_avg_length = avg_length
+                                best_round = round_num
+                                best_epoch = epoch_num
+            except Exception as e:
+                self.logger.info(f"Error loading previous model info from {file}: {str(e)}")
+                continue
+                
+        if best_round is not None:
+            self.client_best_avg_length = best_avg_length
+            self.client_best_round = best_round
+            self.client_best_epoch = best_epoch
+            self.logger.info(f"Loaded previous best model info: round {best_round}, epoch {best_epoch}, avg_length {best_avg_length:.4f}")
+        
     def run(self):
         self.time_estimator.reset(self.start_epoch)
         for epoch in range(self.start_epoch, self.trainer_params['epochs']+1): #论文中的算法1循环
             self.logger.info('=================================================================')
 
             # Train
-            mean_length, best_length, std_length, train_loss = self._train_one_epoch(epoch)
+            mean_length, best_length, std_length, train_loss, epoch_best_avg_length = self._train_one_epoch(epoch)
             
             # LR Decay
             self.scheduler.step()
@@ -145,6 +214,37 @@ class TSPTrainer:
                 torch.save(checkpoint_dict, '{}/checkpoint-{}.pt'.format(ckpt_prefix, epoch))
 
             if all_done:
+                # 在客户端训练结束时，比较当前轮次的最佳模型和之前轮次的最佳模型
+                if self.global_best_avg_length < self.client_best_avg_length:
+                    # 当前轮次的模型更好，替换旧的最佳模型
+                    self.logger.info(f"Current round's best model is better than previous rounds: {self.global_best_avg_length:.4f} vs {self.client_best_avg_length:.4f}")
+                    self.logger.info(f"Saving client {self.client_num}'s new best model from round {self.current_round}, epoch {self.global_best_epoch} with average length {self.global_best_avg_length:.4f}")
+                    
+                    # 删除旧的最佳模型文件（如果存在）
+                    if self.client_best_round is not None:
+                        ckpt_prefix = '{}/client_{}'.format(self.result_folder, self.client_num)
+                        old_model_path = f'{ckpt_prefix}/best_model-{self.client_best_round}-{self.client_best_epoch}.pt'
+                        if os.path.exists(old_model_path):
+                            try:
+                                os.remove(old_model_path)
+                                self.logger.info(f"Removed old best model: {old_model_path}")
+                            except Exception as e:
+                                self.logger.info(f"Failed to remove old model file: {str(e)}")
+                    
+                    # 保存新的最佳模型
+                    ckpt_prefix = '{}/client_{}'.format(self.result_folder, self.client_num)
+                    os.makedirs(ckpt_prefix, exist_ok=True)
+                    
+                    # 添加best_avg_length信息到模型状态中
+                    best_model_state = self.global_best_model_state.copy()
+                    best_model_state['best_avg_length'] = self.global_best_avg_length
+                    
+                    torch.save(best_model_state, '{}/best_model-{}-{}.pt'.format(ckpt_prefix, self.current_round, self.global_best_epoch))
+                else:
+                    # 当前轮次的模型不如之前的最佳模型
+                    self.logger.info(f"Current round's best model is not better than previous rounds: {self.global_best_avg_length:.4f} vs {self.client_best_avg_length:.4f}")
+                    self.logger.info(f"Keeping previous best model from round {self.client_best_round}, epoch {self.client_best_epoch}")
+                
                 self.logger.info(" *** Training Done *** ")
                 self.logger.info("Now, printing log array...")
                 util_print_log_array(self.logger, self.result_log)
@@ -182,7 +282,7 @@ class TSPTrainer:
             batch_lengths.append(batch_avg_length)
             all_min_lengths.extend(batch_min_lengths.tolist())  # 将tensor转换为list并添加
             
-            # 更新最佳模型状态（基于平均性能）
+            # 更新本epoch最佳模型状态（基于平均性能）
             if batch_avg_length < best_avg_length:
                 best_avg_length = batch_avg_length
                 best_model_state = {
@@ -219,14 +319,17 @@ class TSPTrainer:
                         .format(epoch, 100. * episode / train_num_episode,
                                 epoch_avg_length, epoch_best_length, epoch_std_length, loss_AM.avg))
 
-        # 保存最佳模型状态
-        if best_model_state is not None:
-            ckpt_prefix = '{}/client_{}'.format(self.result_folder, self.client_num)
-            os.makedirs(ckpt_prefix, exist_ok=True)
-            torch.save(best_model_state, '{}/best_model-{}.pt'.format(ckpt_prefix, epoch))
-            self.logger.info(f'Saved best model with average length {best_avg_length:.4f}')
+        # 记录本epoch最佳批次平均长度
+        self.logger.info(f'Found best batch in this epoch with average length {best_avg_length:.4f}')
 
-        return epoch_avg_length, epoch_best_length, epoch_std_length, loss_AM.avg
+        # 更新全局最佳模型
+        if best_avg_length < self.global_best_avg_length:
+            self.global_best_avg_length = best_avg_length
+            self.global_best_epoch = epoch
+            self.global_best_model_state = best_model_state
+            self.logger.info(f'New client best model achieved in round {self.current_round}, epoch {epoch} with average length {best_avg_length:.4f}')
+
+        return epoch_avg_length, epoch_best_length, epoch_std_length, loss_AM.avg, best_avg_length
 
     def _train_one_batch(self, batch_size, is_first_batch=False):
         # Prep
