@@ -5,7 +5,7 @@
 ##########################################################################################
 # Machine Environment Config
 
-DEBUG_MODE = False
+DEBUG_MODE = True
 USE_CUDA = not DEBUG_MODE
 CUDA_DEVICE_NUM = 7
 
@@ -27,6 +27,7 @@ sys.path.insert(0, "../..")  # for utils
 import torch
 import copy
 import logging
+import numpy as np
 from utils.utils import *
 
 from TSPTrainer import TSPTrainer as Trainer
@@ -56,6 +57,16 @@ model_params = {
     'logit_clipping': 10,
     'ff_hidden_dim': 512,
     'eval_type': 'argmax',
+    'use_gflownet': True,  # Enable GFlowNet training
+}
+
+# GFlowNet specific parameters
+gflownet_params = {
+    'temperature': 0.5,       # Temperature for softmax sampling in policies
+    'exploration_prob': 0.1,  # Probability of taking random exploration steps
+    'best_boost': 2.0,        # Boost factor for the best solution in weighted loss
+    'weight_temp': 2.0,       # Temperature for calculating weights in weighted loss
+    'lr_logz': 1e-2,          # Learning rate for logZ parameter
 }
 
 optimizer_params = {
@@ -83,28 +94,48 @@ trainer_params = {
         'enable': False,  # enable loading pre-trained model
         #'path': './result/20231227_222700_train__tsp_n50',  # directory path of pre-trained model and log files saved.
         #'epoch': 10,  # epoch version of pre-trained model to load.
-
     }
 }
 
 logger_params = {
     'log_file': {
-        'desc': 'train__tsp_n20',
+        'desc': 'train_gfn_tsp_n20',  # Updated to indicate GFlowNet training
         'filename': 'run_log'
     }
 }
 
 ##########################################################################################
 
-def initialize_pomo_model(model_params):
+def initialize_gfn_model(model_params):
+    """Initialize a model with GFlowNet parameters"""
     model = Model(**model_params).to(device)
+    # Initialize logZ parameter with small random value for stability
+    with torch.no_grad():
+        model.logZ.data = torch.tensor(np.log(model_params['problem_size']), device=device)
     return model
 
 
 def fed_avg(models):
-    #接收模型对象列表，并返回一个更新后的全局模型对象。注意在federated_train函数中是先对模型状态字典进行操作，最后将模型字典转换为对象传输给fedavg函数。
-    global_state_dict = {key: torch.mean(torch.stack([model.state_dict()[key] for model in models]), dim=0) 
-                         for key in models[0].state_dict()}
+    """Modified FedAvg implementation to properly handle GFlowNet-specific parameters"""
+    # Standard parameters averaging
+    global_state_dict = {}
+    
+    # Get keys from the first model
+    keys = models[0].state_dict().keys()
+    
+    for key in keys:
+        # Stack and average parameters from all models
+        stacked_params = torch.stack([model.state_dict()[key] for model in models], dim=0)
+        
+        # Special handling for logZ parameter - use geometric mean instead of arithmetic mean
+        if key == 'logZ':
+            # Convert logZ to normal scale, average, then convert back to log scale
+            exp_logZ = torch.exp(stacked_params)
+            avg_exp_logZ = torch.mean(exp_logZ, dim=0)
+            global_state_dict[key] = torch.log(avg_exp_logZ)
+        else:
+            # Standard arithmetic mean for other parameters
+            global_state_dict[key] = torch.mean(stacked_params, dim=0)
     
     global_model = Model(**model_params).to(device)
     global_model.load_state_dict(global_state_dict)
@@ -112,7 +143,7 @@ def fed_avg(models):
     return global_model
 
 
-def federated_train(num_clients, global_model, env_params, model_params, optimizer_params, trainer_params, num_rounds):
+def federated_train(num_clients, global_model, env_params, model_params, optimizer_params, trainer_params, gflownet_params, num_rounds):
     client_models = [None for _ in range(num_clients)]  # 初始化客户端模型列表
 
     # 初始化每个客户端的优化器状态字典
@@ -121,6 +152,7 @@ def federated_train(num_clients, global_model, env_params, model_params, optimiz
     for round in range(num_rounds):
         logger = logging.getLogger('root')
         logger.info("=================== Communicate Round {} ========================".format(round+1))
+        logger.info(f"Current global logZ value: {global_model.logZ.item():.4f}")
         
         # 训练每个客户端模型
         for i in range(num_clients):
@@ -133,15 +165,19 @@ def federated_train(num_clients, global_model, env_params, model_params, optimiz
             else:
                 client_env_params['distribution'] = 'uniform'
 
-            # 创建新的 Trainer 实例
+            # 创建新的 Trainer 实例，传入GFlowNet参数
+            local_trainer_params = copy.deepcopy(trainer_params)
+            # 将gflownet_params参数添加到trainer_params中
+            for key, value in gflownet_params.items():
+                local_trainer_params[key] = value
+            
             trainer = Trainer(env_params=client_env_params,
                               model_params=model_params,
                               optimizer_params=optimizer_params,
-                              trainer_params=trainer_params,
+                              trainer_params=local_trainer_params,
                               client_num=i+1)
             
-            trainer.logger.info(" *** Client{}:{} Start Training *** ".format(i+1, client_env_params['distribution']))
-
+            trainer.logger.info(" *** Client{}:{} Start Training with GFlowNet *** ".format(i+1, client_env_params['distribution']))
                 
             # global_model在外循环中更新，所以通信频率就是内循环结束，每个client_model训练完所设置的epochs次数
             # 每轮通信中client_model都接受来自global_model的模型字典更新
@@ -158,6 +194,8 @@ def federated_train(num_clients, global_model, env_params, model_params, optimiz
             client_models[i] = copy.deepcopy(trainer.model.state_dict())
             client_optimizer_states[i] = trainer.optimizer.state_dict()
 
+            # 记录本轮客户端的logZ值
+            trainer.logger.info(f"Client {i+1} logZ after training: {trainer.model.logZ.item():.4f}")
 
         # 创建模型对象列表，用于聚合
         client_models_objs = [Model(**model_params).to(device) for _ in range(num_clients)]
@@ -167,22 +205,34 @@ def federated_train(num_clients, global_model, env_params, model_params, optimiz
         # 聚合模型参数
         global_model = fed_avg(client_models_objs)
 
-         # 每一轮通信都保存全局模型和其他结果
+        # 记录聚合后的logZ值
+        logger.info(f"Global logZ after aggregation: {global_model.logZ.item():.4f}")
+
+        # 每一轮通信都保存全局模型和其他结果
         save_global_model(global_model, trainer.result_folder, round)
 
     return global_model
 
 
 def save_global_model(model, save_path, round):
-    #保存全局模型到指定路径。
+    """保存全局模型到指定路径，增加保存logZ值"""
     if not os.path.exists(save_path):
         os.makedirs(save_path)
     # 修改文件名以包含round参数。由于round从0开始，所以加1。
     filename = f'globalModel-{round + 1}.pt'
     save_file_path = os.path.join(save_path, filename)
-    # 保存模型状态字典
-    torch.save(model.state_dict(), save_file_path)
-
+    
+    # 保存模型状态字典和logZ值
+    checkpoint = {
+        'model_state_dict': model.state_dict(),
+        'logZ': model.logZ.item()
+    }
+    torch.save(checkpoint, save_file_path)
+    
+    # 额外保存当前logZ值到单独的文件，用于跟踪
+    logz_file = os.path.join(save_path, 'logZ_values.txt')
+    with open(logz_file, 'a') as f:
+        f.write(f"Round {round + 1}: {model.logZ.item():.6f}\n")
 
 
 def _set_debug_mode():
@@ -199,6 +249,9 @@ def _print_config():
     logger.info('DEBUG_MODE: {}'.format(DEBUG_MODE))
     logger.info('USE_CUDA: {}, CUDA_DEVICE_NUM: {}'.format(USE_CUDA, CUDA_DEVICE_NUM))
     logger.info('num_clients: {}, num_rounds: {}'.format(num_clients, num_rounds))
+    logger.info('GFlowNet Mode: {}'.format(model_params['use_gflownet']))
+    if model_params['use_gflownet']:
+        logger.info('GFlowNet Parameters: {}'.format(gflownet_params))
     [logger.info(g_key + "{}".format(globals()[g_key])) for g_key in globals().keys() if g_key.endswith('params')]
 
 
@@ -209,19 +262,57 @@ def main():
     create_logger(**logger_params)
     _print_config()
 
-    # 初始化global_model
-    global_model = initialize_pomo_model(model_params) 
+    # 初始化global_model，使用支持GFlowNet的初始化
+    model_params['problem_size'] = env_params['problem_size']  # Ensure problem_size is set for logZ initialization
+    global_model = initialize_gfn_model(model_params) 
 
-    # 调用联邦学习训练函数
-    global_model = federated_train(num_clients, global_model, env_params, model_params, optimizer_params, trainer_params, num_rounds)  
+    # 调用联邦学习训练函数，增加GFlowNet参数
+    global_model = federated_train(num_clients, global_model, env_params, model_params, 
+                                   optimizer_params, trainer_params, gflownet_params, num_rounds)  
 
     # 绘制各个客户端训练的图像
     result_folder = get_result_folder()
     run_log_path = '{}/run_log'.format(result_folder)
     client_data = parse_log_data(run_log_path)
     plot_scores_and_losses(client_data, result_folder)
+    
+    # 绘制logZ变化图
+    logz_file = os.path.join(result_folder, 'logZ_values.txt')
+    if os.path.exists(logz_file):
+        plot_logz_values(logz_file, result_folder)
+    
     logger = logging.getLogger('root')
     logger.info("Plots are saved successfully.")
+
+
+def plot_logz_values(logz_file, result_folder):
+    """Plot the evolution of logZ values across communication rounds"""
+    import matplotlib.pyplot as plt
+    
+    # Read logZ values
+    rounds = []
+    logz_values = []
+    
+    with open(logz_file, 'r') as f:
+        for line in f:
+            if line.strip():
+                parts = line.strip().split(':')
+                round_num = int(parts[0].split()[1])
+                logz_value = float(parts[1].strip())
+                rounds.append(round_num)
+                logz_values.append(logz_value)
+    
+    # Create plot
+    plt.figure(figsize=(10, 6))
+    plt.plot(rounds, logz_values, 'b-o', linewidth=2)
+    plt.xlabel('Communication Round')
+    plt.ylabel('logZ Value')
+    plt.title('Evolution of logZ Parameter')
+    plt.grid(True)
+    
+    # Save figure
+    plt.savefig(os.path.join(result_folder, 'logZ_evolution.png'))
+    plt.close()
 
 
 ##########################################################################################

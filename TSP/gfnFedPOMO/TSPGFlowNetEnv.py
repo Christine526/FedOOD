@@ -266,8 +266,6 @@ class TSPGFlowNetEnv(DiscreteEnv):
     def _get_travel_distance(self, tours: torch.Tensor) -> torch.Tensor:
         """计算路径的总长度"""
         
-        print(f"计算距离的tours形状: {tours.shape}")  # 调试信息
-        
         # 检查维度并自动调整形状
         if tours.dim() == 2:
             # 如果是2D张量 [batch_size*pomo_size, problem_size]，则重塑为3D
@@ -275,7 +273,6 @@ class TSPGFlowNetEnv(DiscreteEnv):
             total_size, problem_size = tours.shape
             batch_size = total_size // self.pomo_size
             tours = tours.view(batch_size, self.pomo_size, problem_size)
-            print(f"重塑后tours形状: {tours.shape}")  # 显示重塑后的形状
         
         # 现在tours保证是3D形状: [batch_size, pomo_size, problem_size]
         batch_size, curr_pomo_size, problem_size = tours.shape
@@ -302,8 +299,6 @@ class TSPGFlowNetEnv(DiscreteEnv):
         
         # 计算总距离 [batch_size, pomo_size]
         total_dists = dists.sum(dim=2) + loop_dists
-
-        print(f"total_dists: {total_dists}")
         
         return total_dists
 
@@ -324,25 +319,18 @@ class TSPGFlowNetEnv(DiscreteEnv):
         Returns:
             转换后的正值奖励，形状与输入相同 [batch_size, pomo_size]
         """
-        print("\n=== 奖励计算调试信息 ===")
-        print(f"原始距离: {distances}") 
-        print(f"距离张量形状: {distances.shape}") #确保形状为[batch_size, pomo_size]
-        print(f"每个问题实例的路径数量: {self.pomo_size}")
             
         # 1. 在每个问题实例内找最短距离 - 确保是在pomo_size维度上找最小值
         min_distances = distances.min(dim=1, keepdim=True)[0]  # [batch_size, 1]
-        print(f"每个问题实例的最短距离: {min_distances.squeeze()}")
         
-        # 2. 修改：明确地广播到每个pomo路径
+        # 2. 明确地广播到每个pomo路径
         batch_size, pomo_size = distances.shape
         relative_distances = distances / min_distances.expand(batch_size, pomo_size)
-        print(f"相对距离比: {relative_distances}")
         
         # 3. 使用指数函数计算奖励
         # 当距离等于最短距离时，relative_distances = 1，得到最高奖励 1.0
         # 当距离越长，relative_distances > 1，奖励迅速降低
         rewards = torch.exp(-alpha * (relative_distances - 1))
-        print(f"最终奖励: {rewards}")
         
         # 返回奖励 [batch_size, pomo_size]
         return rewards

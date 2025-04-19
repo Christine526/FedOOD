@@ -1,6 +1,9 @@
 import os
 import torch
 from logging import getLogger
+import copy
+import random
+import numpy as np
 
 from TSPGFlowNetEnv import TSPGFlowNetEnv, TSPEnvAdapter
 from TSPModel import TSPModel as Model
@@ -59,7 +62,26 @@ class TSPTrainer:
         # Create compatibility layer with original environment interface
         self.env = TSPEnvAdapter(self.gfn_env)
         
-        self.optimizer = Optimizer(self.model.parameters(), **self.optimizer_params['optimizer'])
+        # Create optimizer with separate learning rate for logZ parameter if specified
+        if 'lr_logz' in self.trainer_params:
+            # Create parameter groups with different learning rates
+            policy_params = [p for n, p in self.model.named_parameters() if n != 'logZ']
+            logz_params = [p for n, p in self.model.named_parameters() if n == 'logZ']
+            
+            # Log the parameter groups
+            self.logger.info(f"Using separate learning rate for logZ: {self.trainer_params['lr_logz']}")
+            self.logger.info(f"Policy parameters count: {sum(p.numel() for p in policy_params)}")
+            self.logger.info(f"LogZ parameters count: {sum(p.numel() for p in logz_params)}")
+            
+            # Create optimizer with parameter groups
+            self.optimizer = Optimizer([
+                {'params': policy_params, **self.optimizer_params['optimizer']},
+                {'params': logz_params, 'lr': self.trainer_params['lr_logz']}
+            ])
+        else:
+            # Standard optimizer for all parameters
+            self.optimizer = Optimizer(self.model.parameters(), **self.optimizer_params['optimizer'])
+        
         self.scheduler = Scheduler(self.optimizer, **self.optimizer_params['scheduler'])
         
         # Restore
@@ -101,6 +123,10 @@ class TSPTrainer:
             elapsed_time_str, remain_time_str = self.time_estimator.get_est_string(epoch, self.trainer_params['epochs'])
             self.logger.info("Epoch {:3d}/{:3d}: Time Est.: Elapsed[{}], Remain[{}]".format(
                 epoch, self.trainer_params['epochs'], elapsed_time_str, remain_time_str))
+
+            # Log current logZ value
+            if hasattr(self.model, 'logZ'):
+                self.logger.info(f"Current logZ value: {self.model.logZ.item():.4f}")
 
             all_done = (epoch == self.trainer_params['epochs'])
             model_save_interval = self.trainer_params['logging']['model_save_interval']
@@ -245,8 +271,28 @@ class TSPTrainer:
             # Get probabilities
             flat_probs = torch.softmax(flat_logits, dim=-1)
             
-            # Sample actions
-            flat_actions = flat_probs.multinomial(1).squeeze(-1)
+            # Implement exploration based on exploration_prob parameter
+            if 'exploration_prob' in self.trainer_params and random.random() < self.trainer_params['exploration_prob']:
+                # Random exploration - sample uniformly from valid actions
+                # Find valid actions based on mask
+                valid_actions = []
+                flat_mask_np = flat_mask.cpu().numpy()
+                
+                for i in range(batch_size * pomo_size):
+                    row_valid = np.where(flat_mask_np[i] != float('-inf'))[0]
+                    if len(row_valid) > 0:
+                        # Choose random valid action
+                        valid_actions.append(np.random.choice(row_valid))
+                    else:
+                        # Fallback if no valid actions (shouldn't happen)
+                        valid_actions.append(0)
+                
+                # Convert list to tensor
+                flat_actions = torch.tensor(valid_actions, device=flat_logits.device, dtype=torch.long)
+            else:
+                # Sample actions from policy
+                flat_actions = flat_probs.multinomial(1).squeeze(-1)
+            
             selected = flat_actions.reshape(batch_size, pomo_size)
             
             # Record log probabilities for forward policy
@@ -262,21 +308,32 @@ class TSPTrainer:
             
             # If not done, compute backward policy log probabilities
             if not done:
-                # Get backward policy logits
+                # Get backward policy logits based on the state *before* the action and the action *taken*
+                # These logits represent P(previous_node | state, action=selected)
                 backward_logits = self.model.get_backward_logits(state, selected)
                 
                 if backward_logits is not None:
-                    # Apply softmax to get probabilities
+                    # Apply softmax to get probabilities over possible previous nodes
                     flat_back_logits = backward_logits.reshape(batch_size * pomo_size, -1)
                     flat_back_probs = torch.softmax(flat_back_logits, dim=-1)
                     
-                    # Get log probabilities for the taken backward action
-                    # This is simplified - in a real implementation, you'd identify the correct backward action
-                    # For now, we'll assume the backward action is the last city visited
-                    backward_actions = torch.zeros_like(flat_actions)  # Placeholder
-                    flat_log_pb = torch.log(flat_back_probs.gather(1, backward_actions.unsqueeze(-1)).squeeze(-1) + 1e-10)
-                    log_pb = flat_log_pb.reshape(batch_size, pomo_size)
-                    log_pb_list.append(log_pb)
+                    # Get log probabilities for the *actual* backward transition.
+                    # The node visited *before* the 'selected' node is 'state.current_node'.
+                    # We need the probability P_B(state | next_state), which corresponds to predicting
+                    # 'state.current_node' given the context provided to get_backward_logits.
+                    # Ensure state.current_node is not None before using it.
+                    if state.current_node is not None:
+                        # Flatten the previous node indices for gather
+                        previous_node_indices = state.current_node.reshape(batch_size * pomo_size)
+                        
+                        # Gather the log probability of the actual previous node
+                        flat_log_pb = torch.log(flat_back_probs.gather(1, previous_node_indices.unsqueeze(-1)).squeeze(-1) + 1e-10)
+                        log_pb = flat_log_pb.reshape(batch_size, pomo_size)
+                        log_pb_list.append(log_pb)
+                    else:
+                        # Handle the case where current_node is None (shouldn't happen after the first step)
+                        # Append zeros or handle appropriately if this case is possible
+                        log_pb_list.append(torch.zeros(batch_size, pomo_size, device=selected.device))
             
             # Update state for next iteration
             state = next_state
@@ -295,7 +352,7 @@ class TSPTrainer:
         
         # 为每个轨迹计算权重
         # 计算权重矩阵 shape: [batch_size, pomo_size]
-        def calculate_weights(rewards, temperature=2.0, best_boost=2.0):
+        def calculate_weights(rewards, temperature=0.5, best_boost=2.0):
             # 找到每个批次中的最佳路径索引
             _, best_indices = rewards.max(dim=1, keepdim=True)  # [batch_size, 1]
             
@@ -318,8 +375,10 @@ class TSPTrainer:
             return weights
 
         # 实现加权TB损失
-        # 在TB损失计算之前
-        weights = calculate_weights(reward, temperature=2.0, best_boost=2.0)
+        # 在TB损失计算之前，使用trainer_params中的weight_temp和best_boost
+        weight_temp = self.trainer_params.get('weight_temp', 2.0)  # Default to 2.0 if not provided
+        best_boost = self.trainer_params.get('best_boost', 2.0)    # Default to 2.0 if not provided
+        weights = calculate_weights(reward, temperature=weight_temp, best_boost=best_boost)
 
         # Get log rewards (clamped for stability)
         log_rewards = torch.log(torch.clamp(reward, min=1e-10))  # [batch_size, pomo_size]
