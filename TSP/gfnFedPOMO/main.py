@@ -236,12 +236,14 @@ def save_global_model(model, save_path, round):
 
 
 def _set_debug_mode():
-    global trainer_params, num_clients, num_rounds
+    global device, trainer_params, num_clients, num_rounds
+    device = torch.device(f"cpu")
     trainer_params['epochs'] = 2
     trainer_params['train_episodes'] = 10
     trainer_params['train_batch_size'] = 4
     num_clients = 3
     num_rounds = 2
+
 
 
 def _print_config():
