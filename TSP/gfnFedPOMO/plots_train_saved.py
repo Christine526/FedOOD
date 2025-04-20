@@ -18,103 +18,63 @@ def parse_log_data(log_file):
     data = {}
     current_client = ''  # 当前正在处理的客户端
     current_epoch = None  # 当前处理的epoch
+    current_round = None  # 当前处理的通信轮次
+    
     with open(log_file, 'r') as file:
         lines = file.readlines()
         for i, line in enumerate(lines):
+            # 检测当前通信轮次
+            round_match = re.search(r'=================== Communicate Round (\d+) ========================', line)
+            if round_match:
+                current_round = int(round_match.group(1))
+                
             client_match = re.search(r'\*\*\* (Client\d+):(\w+) Start Training with GFlowNet \*\*\*', line)
             if client_match:
                 current_client = client_match.group(1)
                 client_type = client_match.group(2)
                 if current_client not in data:
-                    data[current_client] = {'type': client_type, 'score': [], 'loss': [], 'epoch': []}
+                    data[current_client] = {'type': client_type, 'rounds': [], 'epochs': [], 'scores': [], 'losses': []}
                 current_epoch = None  # 重置epoch
+            
+            # 检测client标识的行
+            client_id_match = re.search(r'Client (\d+) logZ after training', line)
+            if client_id_match:
+                client_id = int(client_id_match.group(1))
+                current_client = f'Client{client_id}'
+                if current_client not in data:
+                    data[current_client] = {'type': 'Unknown', 'rounds': [], 'epochs': [], 'scores': [], 'losses': []}
 
             # 检测当前处理的epoch
             epoch_match = re.search(r'Epoch\s+(\d+)', line)
-            if epoch_match:
+            if epoch_match and "Epoch range" not in line:
                 current_epoch = int(epoch_match.group(1))
 
-            # 检测train_score_list和train_loss_list的行
-            score_match = re.search(r'train_mean_length_list = \[([\d\.,\s\-]+)\]', line)
-            if score_match and current_client:
-                scores = [float(x) for x in score_match.group(1).split(',')]
-                # 只有当当前没有数据，或者新数据更多时才替换
-                if not data[current_client]['score'] or len(scores) > len(data[current_client]['score']):
-                    data[current_client]['score'] = scores
-                    data[current_client]['epoch'] = list(range(1, len(scores) + 1))
-
-            loss_match = re.search(r'train_loss_list = \[([\d\.,\s\-]+)\]', line)
-            if loss_match and current_client:
-                losses = [float(x) for x in loss_match.group(1).split(',')]
-                # 只有当当前没有数据，或者新数据更多时才替换
-                if not data[current_client]['loss'] or len(losses) > len(data[current_client]['loss']):
-                    data[current_client]['loss'] = losses
-
-            # 检测每个epoch的最佳批次平均长度
-            # 注意：支持两种日志格式，旧的和新的
-            best_batch_match = re.search(r'(Saved best model|Found best batch in this epoch) with average length ([\d\.]+)', line)
-            if best_batch_match and current_client and current_epoch is not None:
-                best_avg_length = float(best_batch_match.group(2))
+            # 检测每个epoch的最佳批次平均长度和损失
+            result_match = re.search(r'Epoch\s+(\d+): Train \(100%\)\s+Avg Length: ([\d\.]+), Best Length: ([\d\.]+), Std: ([\d\.]+),\s+Loss: ([\d\.]+)', line)
+            if result_match and current_client and current_round is not None:
+                epoch = int(result_match.group(1))
+                avg_length = float(result_match.group(2))
+                loss = float(result_match.group(5))
                 
-                # 检查是否已经存在这个epoch的数据
-                existing_indices = [i for i, e in enumerate(data[current_client]['epoch']) if e == current_epoch]
-                if existing_indices:
-                    # 如果存在，更新数据
-                    data[current_client]['score'][existing_indices[0]] = best_avg_length
-                else:
-                    # 如果不存在，添加新数据
-                    if current_epoch <= len(data[current_client]['score']):
-                        # 如果epoch在已有列表范围内，更新相应位置
-                        data[current_client]['score'][current_epoch - 1] = best_avg_length
-                    else:
-                        # 否则追加
-                        data[current_client]['epoch'].append(current_epoch)
-                        data[current_client]['score'].append(best_avg_length)
-                
-            # 检测每个epoch的损失记录
-            loss_epoch_match = re.search(r'Epoch\s+\d+.*Loss: ([\d\.]+)', line)
-            if loss_epoch_match and current_client and current_epoch is not None and "train_loss_list" not in line:
-                loss_val = float(loss_epoch_match.group(1))
-                
-                # 检查是否在已有范围内
-                if current_epoch <= len(data[current_client]['loss']):
-                    # 更新相应位置
-                    data[current_client]['loss'][current_epoch - 1] = loss_val
-                else:
-                    # 追加
-                    data[current_client]['loss'].append(loss_val)
-
-    # 确保数据一致性
-    for client in data:
-        # 确保score和loss长度一致
-        while len(data[client]['score']) < len(data[client]['loss']):
-            data[client]['score'].append(data[client]['score'][-1] if data[client]['score'] else 0)
-        while len(data[client]['loss']) < len(data[client]['score']):
-            data[client]['loss'].append(data[client]['loss'][-1] if data[client]['loss'] else 0)
-        
-        # 确保epoch正确
-        data[client]['epoch'] = list(range(1, len(data[client]['score']) + 1))
+                # 添加这条数据到客户端记录中
+                data[current_client]['rounds'].append(current_round)
+                data[current_client]['epochs'].append(epoch)
+                data[current_client]['scores'].append(avg_length)
+                data[current_client]['losses'].append(loss)
 
     # 调试输出
     logger = logging.getLogger('root')
     for client, values in data.items():
-        logger.info(f"Parsed data for {client}: {len(values['epoch'])} epochs, {len(values['score'])} scores, {len(values['loss'])} losses")
-        if values['epoch']:
-            logger.info(f"Epoch range: {min(values['epoch'])} - {max(values['epoch'])}")
+        if values['rounds']:
+            logger.info(f"Parsed data for {client}: {len(values['rounds'])} total data points")
+            logger.info(f"Round range: {min(values['rounds'])} - {max(values['rounds'])}")
+            logger.info(f"Epoch range: {min(values['epochs'])} - {max(values['epochs'])}")
+            logger.info(f"Score range: {min(values['scores']):.4f} - {max(values['scores']):.4f}")
+            logger.info(f"Loss range: {min(values['losses']):.4f} - {max(values['losses']):.4f}")
+        else:
+            logger.info(f"No data parsed for {client}")
 
     return data
-
-
-def find_epoch_from_context(file, line):
-    """从上下文中找到对应的epoch编号"""
-    # 这个实现可能需要根据日志格式调整
-    # 先尝试在当前行查找epoch
-    epoch_match = re.search(r'Epoch\s+(\d+)', line)
-    if epoch_match:
-        return int(epoch_match.group(1))
-    
-    # 如果当前行没有，可以在前面几行查找最近的epoch
-    return None
 
 
 # 绘图函数
@@ -122,71 +82,108 @@ def plot_scores_and_losses(client_data, result_folder, num_rounds=25):
     client_num = 0
     for client, values in client_data.items():
         client_num += 1
-
-        # 确保有有效的数据可绘制
         logger = logging.getLogger('root')
-        if not values['score']:
-            logger.info(f"Skipping {client} due to empty score data.")
-            continue
-            
-        # 如果没有损失数据，创建虚拟数据以保持绘图的一致性
-        if not values['loss'] and values['score']:
-            logger.info(f"No loss data for {client}, using dummy data.")
-            values['loss'] = [0.0] * len(values['score'])
         
-        # 对数据进行排序并清理
+        # 检查是否有有效的数据可绘制
+        if not values['scores'] or not values['losses']:
+            logger.info(f"Skipping {client} due to empty score or loss data.")
+            continue
+        
+        # 确保数据类型正确并创建有序的数据
         clean_data = []
-        for idx, (ep, score, loss) in enumerate(zip(values['epoch'], values['score'], values['loss'])):
-            if not (isinstance(score, (int, float)) and isinstance(loss, (int, float))):
-                logger.info(f"Skipping invalid data at index {idx}: epoch={ep}, score={score}, loss={loss}")
+        
+        for idx, (round_num, epoch, score, loss) in enumerate(zip(
+                values['rounds'], values['epochs'], values['scores'], values['losses'])):
+            try:
+                round_val = int(round_num)
+                epoch_val = int(epoch)
+                score_val = float(score)
+                loss_val = float(loss)
+                
+                # 全局序列号 = (round - 1) * epochs_per_round + (epoch - 1)
+                # 例如: round 1, epoch 1 -> 0
+                #       round 1, epoch 2 -> 1
+                #       round 2, epoch 1 -> 2
+                #       round 2, epoch 2 -> 3
+                global_idx = (round_val - 1) * max(values['epochs']) + epoch_val
+                
+                clean_data.append((global_idx, score_val, loss_val, f"R{round_val}E{epoch_val}"))
+            except (ValueError, TypeError):
+                logger.info(f"Skipping invalid data at index {idx}")
                 continue
-            clean_data.append((ep, score, loss))
         
         if not clean_data:
             logger.info(f"No valid data points for {client} after cleaning.")
             continue
-            
-        sorted_data = sorted(clean_data)
-        values['epoch'], values['score'], values['loss'] = zip(*sorted_data)
+        
+        # 按全局序列号排序
+        clean_data.sort(key=lambda x: x[0])
+        
+        # 解包排序后的数据
+        global_indices = [item[0] for item in clean_data]
+        scores = [item[1] for item in clean_data]
+        losses = [item[2] for item in clean_data]
+        labels = [item[3] for item in clean_data]
         
         # 记录绘图的数据状态
-        logger.info(f"Plotting {client} with {len(values['epoch'])} data points.")
-        logger.info(f"Score range: {min(values['score']):.4f} - {max(values['score']):.4f}")
-        logger.info(f"Loss range: {min(values['loss']):.4f} - {max(values['loss']):.4f}")
+        logger.info(f"Plotting {client} with {len(clean_data)} data points.")
+        logger.info(f"Score range: {min(scores):.4f} - {max(scores):.4f}")
+        logger.info(f"Loss range: {min(losses):.4f} - {max(losses):.4f}")
         
-        # 创建与示例图像类似的图表
+        # 如果loss值过大，使用log scale
+        use_log_scale = max(losses) > 100
+        
+        # 创建图表
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 8), sharex=True)
         
-        # 将epoch转换为federated learning context下的epoch (epoch * num_rounds)
-        # 这样横轴代表全局通信轮次中的epoch
-        fed_epochs = np.array(values['epoch']) * num_rounds
-        
-        # 绘制 Length 图 (上图) - 显示每个epoch的最佳批次平均长度
-        ax1.plot(fed_epochs, values['score'], 'o-', color='#1f77b4', linewidth=1.5, markersize=4)
-        ax1.set_ylabel('Best Batch Average Length')
-        ax1.set_title(f"{values['type']} Circuit Best Length Per Epoch")
+        # 绘制 Length 图 (上图)
+        ax1.plot(global_indices, scores, 'o-', color='#1f77b4', linewidth=1.5, markersize=4)
+        ax1.set_ylabel('Mean Length')
+        ax1.set_title(f"{client} Circuit Mean Length Across All Rounds and Epochs")
         ax1.grid(True, linestyle='--', alpha=0.7)
         
+        # 添加垂直线分隔不同的轮次
+        round_start_indices = []
+        current_round = 1
+        for i, (idx, _, _, label) in enumerate(clean_data):
+            round_num = int(label.split('E')[0][1:])
+            if round_num > current_round:
+                current_round = round_num
+                round_start_indices.append(i)
+        
+        for idx in round_start_indices:
+            pos = global_indices[idx]
+            ax1.axvline(x=pos, color='gray', linestyle='--', alpha=0.5)
+            ax2.axvline(x=pos, color='gray', linestyle='--', alpha=0.5)
+        
         # 绘制 Loss 图 (下图)
-        ax2.plot(fed_epochs, values['loss'], 'o-', color='#d62728', linewidth=1.5, markersize=4)
-        ax2.set_xlabel('Epoch')
+        ax2.plot(global_indices, losses, 'o-', color='#d62728', linewidth=1.5, markersize=4)
+        if use_log_scale:
+            ax2.set_yscale('log')
+        ax2.set_xlabel('Global Training Step')
         ax2.set_ylabel('Loss')
         ax2.grid(True, linestyle='--', alpha=0.7)
         
+        # 设置X轴刻度和标签
+        # 每个全局步骤显示轮次和epoch
+        ax2.set_xticks(global_indices)
+        ax2.set_xticklabels(labels, rotation=45, ha='right')
+        plt.setp(ax2.xaxis.get_majorticklabels(), fontsize=8)
+        
         # 添加x轴标签说明
-        fig.text(0.5, 0.01, 'Epoch (Federated Learning: epoch × num_rounds)', ha='center', fontsize=10)
+        fig.text(0.5, 0.01, 'Global Training Step (R: Round, E: Epoch)', ha='center', fontsize=10)
         
         # 调整布局
         plt.tight_layout()
         
         # 保存图像
-        image_prefix = os.path.join(result_folder, f'client_{client_num}')
-        os.makedirs(image_prefix, exist_ok=True)
-        plt.savefig(f'{image_prefix}/training_plot.png')
+        client_dir = os.path.join(result_folder, f'client_{client_num}')
+        os.makedirs(client_dir, exist_ok=True)
+        plt.savefig(os.path.join(client_dir, 'training_plot.png'))
         plt.close()
 
         # 记录日志
-        logger.info(f"Created training plot for {client} in {image_prefix}/training_plot.png")
+        logger.info(f"Created training plot for {client} in {client_dir}/training_plot.png")
 
 
 #手动针对某run_log文件进行绘图

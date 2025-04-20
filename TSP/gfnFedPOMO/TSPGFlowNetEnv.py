@@ -93,6 +93,8 @@ class TSPGFlowNetEnv(DiscreteEnv):
         self.pomo_size = problem_size if pomo_size is None else pomo_size
         self.batch_size = batch_size
         self._device = device
+        # 保存分布类型
+        self.distribution = distribution
         
         # 初始状态：全部为-1的张量，表示所有城市都未访问
         s0 = torch.full((problem_size,), fill_value=-1, dtype=torch.long, device=device)
@@ -278,27 +280,36 @@ class TSPGFlowNetEnv(DiscreteEnv):
         batch_size, curr_pomo_size, problem_size = tours.shape
         device = tours.device
         
-        # 获取按照路径顺序排列的城市坐标
-        coords_batch = torch.zeros((batch_size, curr_pomo_size, problem_size, 2), device=device)
+        # 创建用于gather操作的索引
+        gathering_index = tours.unsqueeze(3).expand(batch_size, curr_pomo_size, problem_size, 2)
+        # shape: (batch, pomo, problem, 2)
         
-        # city_coords的形状为[batch_size, problem_size, 2]
-        for i in range(batch_size):
-            # 确保索引在有效范围内
-            batch_idx = i % self.city_coords.shape[0]
-            # 检查tours中的值是否在有效范围内
-            if (tours[i] >= 0).any() and (tours[i] < self.problem_size).all():
-                coords_batch[i] = self.city_coords[batch_idx][tours[i]]
-            else:
-                print(f"Warning: Invalid tour indices in batch {i}: {tours[i]}")
-                
-        # 计算相邻城市间的距离
-        dists = torch.norm(coords_batch[:, :, 1:] - coords_batch[:, :, :-1], p=2, dim=3)
+        # 扩展城市坐标以匹配索引大小
+        # 确保city_coords的第一维大小充足，如果不够则循环使用
+        if self.city_coords.shape[0] < batch_size:
+            # 如果批次大小大于城市坐标的第一维，则需要扩展
+            repeat_factor = (batch_size + self.city_coords.shape[0] - 1) // self.city_coords.shape[0]
+            expanded_coords = self.city_coords.repeat(repeat_factor, 1, 1)
+            # 截取需要的部分
+            expanded_coords = expanded_coords[:batch_size]
+        else:
+            expanded_coords = self.city_coords[:batch_size]
+            
+        # 将城市坐标扩展到所有POMO路径
+        seq_expanded = expanded_coords[:, None, :, :].expand(batch_size, curr_pomo_size, problem_size, 2)
         
-        # 计算从最后一个城市回到第一个城市的距离
-        loop_dists = torch.norm(coords_batch[:, :, 0] - coords_batch[:, :, -1], p=2, dim=2)
+        # 使用gather根据tours索引重排城市坐标
+        ordered_seq = seq_expanded.gather(dim=2, index=gathering_index)
+        # shape: (batch, pomo, problem, 2)
         
-        # 计算总距离 [batch_size, pomo_size]
-        total_dists = dists.sum(dim=2) + loop_dists
+        # 计算相邻城市之间的距离
+        rolled_seq = ordered_seq.roll(dims=2, shifts=-1)
+        segment_lengths = ((ordered_seq - rolled_seq)**2).sum(3).sqrt()
+        # shape: (batch, pomo, problem)
+        
+        # 计算总距离
+        total_dists = segment_lengths.sum(2)
+        # shape: (batch, pomo)
         
         return total_dists
 
@@ -372,7 +383,8 @@ class TSPEnvAdapter:
         self.problem_size = gfn_env.problem_size
         self.pomo_size = gfn_env.pomo_size
         self.batch_size = gfn_env.batch_size
-        self.distribution = getattr(gfn_env, 'distribution', 'uniform')  # 获取GFlowNet环境的分布类型，默认为uniform
+        # 明确从GFlowNet环境获取分布类型
+        self.distribution = gfn_env.distribution if hasattr(gfn_env, 'distribution') else 'uniform'
         
         # 创建索引
         self.BATCH_IDX = torch.arange(self.batch_size)[:, None].expand(self.batch_size, self.pomo_size)
@@ -489,14 +501,92 @@ class TSPEnvAdapter:
         self.problems = get_random_problems(
             batch_size=self.batch_size,
             problem_size=self.problem_size,
-            distribution=self.distribution  # 使用保存的分布类型
+            distribution=self.distribution
         ).to(self.problems.device)
         
         # 更新GFlowNet环境的城市坐标
         self.gfn_env.city_coords = self.problems
+        # 同时确保GFlowNet环境也有正确的分布类型
+        if not hasattr(self.gfn_env, 'distribution'):
+            self.gfn_env.distribution = self.distribution
         
         # 重置状态
         self.selected_count = None
         self.current_node = None
         self.selected_node_list = None
         self.step_state = None
+    
+    def evaluate(self, model, num_problems=200, test_batch_size = 10):
+        """
+        评估模型在TSP问题上的性能
+        
+        Args:
+            model: 要评估的模型
+            num_problems: 评估问题的数量
+            
+        Returns:
+            float: 平均路径长度
+        """
+        # 设置模型为评估模式
+        model.eval()
+        
+        # 保存当前的batch_size和pomo_size
+        original_batch_size = self.batch_size
+        original_pomo_size = self.pomo_size
+        
+        batches = num_problems // test_batch_size
+        
+        if batches <= 0:
+            batches = 1
+            test_batch_size = num_problems
+        
+        # 评估结果
+        total_length = 0.0
+        
+        with torch.no_grad():
+            for i in range(batches):
+                remaining = min(test_batch_size, num_problems - i * test_batch_size)
+                if remaining <= 0:
+                    break
+                    
+                # 重置环境和生成新问题
+                self.batch_size = remaining
+                self.problems = self.reset_problems()
+                
+                # 重置环境状态
+                reset_state, _, _ = self.reset()
+                
+                # 使用模型的预处理
+                model.pre_forward(reset_state)
+                
+                # 初始状态
+                state, reward, done = self.pre_step()
+                
+                # 使用模型进行推理
+                while not done:
+                    # 获取模型输出的概率
+                    logits = model.get_forward_logits(state)
+                    
+                    # 使用argmax策略选择动作
+                    action = torch.argmax(logits, dim=2)
+                    
+                    # 执行动作
+                    state, reward, done = self.step(action)
+                
+                # 计算这个批次的平均路径长度
+                distances = self._get_travel_distance()  # 直接获取实际距离
+                batch_avg_length = distances.mean().item()
+                
+                # 累加长度
+                total_length += batch_avg_length * remaining
+        
+        # 恢复原始设置
+        self.batch_size = original_batch_size
+        self.pomo_size = original_pomo_size
+        
+        # 生成新问题，恢复环境状态
+        self.problems = self.reset_problems()
+        
+        # 返回平均长度
+        avg_length = total_length / num_problems
+        return avg_length 

@@ -22,6 +22,7 @@ class TSPTrainer:
                  model_params,
                  optimizer_params,
                  trainer_params,
+                 gflownet_params,
                  client_num):
 
         # save arguments
@@ -29,7 +30,7 @@ class TSPTrainer:
         self.model_params = model_params
         self.optimizer_params = optimizer_params
         self.trainer_params = trainer_params
-
+        self.gflownet_params = gflownet_params
         # result folder, logger
         self.logger = getLogger(name='trainer')
         self.result_folder = get_result_folder()
@@ -60,24 +61,23 @@ class TSPTrainer:
         else:
             device = torch.device('cpu')
             torch.set_default_tensor_type('torch.FloatTensor')
-
-        # Enable GFlowNet mode
-        self.model_params['use_gflownet'] = True
         
         # Main Components
         self.model = Model(**self.model_params)
         
         # Initialize GFlowNet environment
         self.gfn_env = TSPGFlowNetEnv(
-            problem_size=env_params['problem_size'],
-            pomo_size=env_params['pomo_size'] if 'pomo_size' in env_params else None,
+            problem_size=self.env_params['problem_size'],
+            pomo_size=self.env_params['pomo_size'] if 'pomo_size' in self.env_params else None,
+            distribution=self.env_params['distribution'],
+            batch_size=self.trainer_params['train_batch_size'],
             device=device
         )
         # Create compatibility layer with original environment interface
         self.env = TSPEnvAdapter(self.gfn_env)
         
         # Create optimizer with separate learning rate for logZ parameter if specified
-        if 'lr_logz' in self.trainer_params:
+        if 'lr_logz' in self.gflownet_params:
             # Create parameter groups with different learning rates
             policy_params = [p for n, p in self.model.named_parameters() if n != 'logZ']
             logz_params = [p for n, p in self.model.named_parameters() if n == 'logZ']
@@ -456,7 +456,7 @@ class TSPTrainer:
         
         # 为每个轨迹计算权重
         # 计算权重矩阵 shape: [batch_size, pomo_size]
-        def calculate_weights(rewards, weight_temp=0.5, best_boost=2.0):
+        def calculate_weights(rewards, weight_temp=0.3, best_boost=10.0):
             # 找到每个批次中的最佳路径索引
             _, best_indices = rewards.max(dim=1, keepdim=True)  # [batch_size, 1]
             
@@ -495,6 +495,12 @@ class TSPTrainer:
         # 使用加权损失进行反向传播
         self.model.zero_grad()
         weighted_loss.backward()
+        
+        # 添加logZ梯度裁剪
+        for param in self.model.parameters():
+            if param is self.model.logZ:
+                torch.nn.utils.clip_grad_value_([param], 0.1)  # 限制logZ梯度
+            
         self.optimizer.step()
         
         # 计算平均路径长度 - 这是缺失的部分
@@ -503,6 +509,14 @@ class TSPTrainer:
         batch_min_lengths = distances.min(dim=1)[0]  # 每个批次的最短距离
         
         return batch_avg_length.item(), batch_min_lengths, weighted_loss.item()
+    
+    def get_best_model_length(self):
+        """返回当前最佳模型的平均路径长度"""
+        if hasattr(self, 'global_best_avg_length'):
+            return self.global_best_avg_length
+        else:
+            # 如果没有记录最佳平均长度，返回无穷大表示没有有效模型
+            return float('inf')
     
     
 

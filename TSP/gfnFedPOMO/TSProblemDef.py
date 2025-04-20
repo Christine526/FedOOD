@@ -1,4 +1,3 @@
-
 import torch
 import numpy as np
 
@@ -10,6 +9,8 @@ def get_random_problems(batch_size, problem_size, distribution='uniform'):
     elif distribution == 'gaussian': 
         # 正态分布（高斯分布），假设中心在0.5，标准差为0.1
         problems = torch.normal(mean=0.5, std=0.1, size=(batch_size, problem_size, 2))
+        # 使用torch.clamp限制坐标在[0,1]范围内
+        problems = torch.clamp(problems, min=0.0, max=1.0)
     elif distribution == 'cluster': #使用这种分布需要限定batch_size为偶数
         # 聚类分布，创建两个聚类中心
         center1 = (torch.rand(1, 1, 2) * 0.5).expand(batch_size//2, problem_size, 2) # 第一个聚类中心在[0,0.5)范围内
@@ -18,6 +19,8 @@ def get_random_problems(batch_size, problem_size, distribution='uniform'):
         cluster1 = torch.normal(mean=center1, std=std)
         cluster2 = torch.normal(mean=center2, std=std)
         problems = torch.cat([cluster1, cluster2], dim=0)
+        # 使用torch.clamp限制坐标在[0,1]范围内
+        problems = torch.clamp(problems, min=0.0, max=1.0)
     elif distribution == 'mixed':
         # 混杂分布
         # 分配 batch_size，并且确保cluster的部分为偶数
@@ -32,6 +35,7 @@ def get_random_problems(batch_size, problem_size, distribution='uniform'):
         problems_gaussian = get_random_problems(sizes[1], problem_size, distribution='gaussian')
         problems_cluster = get_random_problems(sizes[2], problem_size, distribution='cluster')
         problems = torch.cat([problems_uniform, problems_gaussian, problems_cluster], dim=0)
+        # 混合分布已经通过各个子分布进行了clamp处理
     else:
         raise ValueError(f"Unsupported distribution type: {distribution}")
     return problems
