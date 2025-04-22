@@ -4,7 +4,8 @@ import argparse
 import os
 from TSPModel import TSPModel
 from TSPTrainer import TSPTrainer
-from TSPGFlowNetEnv import TSPGFlowNetEnv, TSPEnvAdapter
+from TSPGFlowNetEnv import TSPGFlowNetEnv
+from TSPEnvAdapter import TSPEnvAdapter
 from TSProblemDef import get_random_problems
 
 def test_gflownet_integration(use_cuda=True, cuda_device_num=0):

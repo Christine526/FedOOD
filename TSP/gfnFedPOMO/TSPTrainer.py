@@ -5,7 +5,8 @@ import copy
 import random
 import numpy as np
 
-from TSPGFlowNetEnv import TSPGFlowNetEnv, TSPEnvAdapter
+from TSPGFlowNetEnv import TSPGFlowNetEnv
+from TSPEnvAdapter import TSPEnvAdapter
 from TSPModel import TSPModel as Model
 
 from torch.optim import Adam as Optimizer
@@ -65,6 +66,10 @@ class TSPTrainer:
         # Main Components
         self.model = Model(**self.model_params)
         
+        # 保存奖励函数参数
+        self.alpha = self.gflownet_params.get('alpha', 3.0)  # 默认值3.0
+        self.base = self.gflownet_params.get('base', 2.0)    # 默认值2.0
+        
         # Initialize GFlowNet environment
         self.gfn_env = TSPGFlowNetEnv(
             problem_size=self.env_params['problem_size'],
@@ -73,8 +78,14 @@ class TSPTrainer:
             batch_size=self.trainer_params['train_batch_size'],
             device=device
         )
+        
         # Create compatibility layer with original environment interface
         self.env = TSPEnvAdapter(self.gfn_env)
+        
+        # 将trainer引用传递给环境适配器，以便访问奖励函数参数
+        self.env.set_trainer(self)
+        
+        self.logger.info(f"Using reward function parameters: alpha={self.alpha}, base={self.base}")
         
         # Create optimizer with separate learning rate for logZ parameter if specified
         if 'lr_logz' in self.gflownet_params:
@@ -83,20 +94,39 @@ class TSPTrainer:
             logz_params = [p for n, p in self.model.named_parameters() if n == 'logZ']
             
             # Log the parameter groups
-            self.logger.info(f"Using separate learning rate for logZ: {self.trainer_params['lr_logz']}")
+            self.logger.info(f"Using separate learning rate for logZ: {self.gflownet_params['lr_logz']}")
             self.logger.info(f"Policy parameters count: {sum(p.numel() for p in policy_params)}")
             self.logger.info(f"LogZ parameters count: {sum(p.numel() for p in logz_params)}")
             
             # Create optimizer with parameter groups
             self.optimizer = Optimizer([
                 {'params': policy_params, **self.optimizer_params['optimizer']},
-                {'params': logz_params, 'lr': self.trainer_params['lr_logz']}
+                {'params': logz_params, 'lr': self.gflownet_params['lr_logz']}
             ])
         else:
             # Standard optimizer for all parameters
             self.optimizer = Optimizer(self.model.parameters(), **self.optimizer_params['optimizer'])
         
-        self.scheduler = Scheduler(self.optimizer, **self.optimizer_params['scheduler'])
+        # 创建合适的学习率调度器
+        if self.optimizer_params['scheduler']['type'] == 'cosine':
+            from torch.optim.lr_scheduler import CosineAnnealingLR, CosineAnnealingWarmRestarts
+            
+            # 获取调度器参数
+            T_max = self.optimizer_params['scheduler'].get('T_max', 100)
+            eta_min = self.optimizer_params['scheduler'].get('eta_min', 1e-5)
+            
+            # 使用余弦退火调度器
+            self.scheduler = CosineAnnealingLR(
+                self.optimizer, 
+                T_max=T_max, 
+                eta_min=eta_min
+            )
+            
+            self.logger.info(f"Using CosineAnnealingLR scheduler with T_max={T_max}, eta_min={eta_min}")
+        else:
+            # 默认使用多步骤调度器
+            self.scheduler = Scheduler(self.optimizer, **self.optimizer_params['scheduler'])
+            self.logger.info("Using MultiStepLR scheduler")
         
         # Restore
         self.start_epoch = 1
@@ -517,7 +547,28 @@ class TSPTrainer:
         else:
             # 如果没有记录最佳平均长度，返回无穷大表示没有有效模型
             return float('inf')
-    
+
+    # 确保模型初始化的标准偏差合理，避免过大或过小
+    def _initialize_model_weights(self):
+        """初始化模型参数，使用更稳定的初始化方法"""
+        for name, param in self.model.named_parameters():
+            if 'weight' in name:
+                if len(param.shape) >= 2:  # 对于二维或更高维的权重矩阵使用xavier初始化
+                    torch.nn.init.xavier_uniform_(param, gain=0.01)
+                else:  # 对于一维的偏置使用正态分布初始化
+                    torch.nn.init.normal_(param, mean=0.0, std=0.01)
+            elif 'bias' in name:
+                torch.nn.init.zeros_(param)  # 偏置初始化为0
+                
+        # 初始化logZ参数，使用更稳定的初始值
+        if hasattr(self.model, 'logZ'):
+            with torch.no_grad():
+                # 使用问题大小的对数作为logZ的初始值，通常是一个合理的估计
+                self.model.logZ.data = torch.tensor(
+                    np.log(self.env_params['problem_size']), 
+                    device=self.model.logZ.device
+                )
+
     
 
     

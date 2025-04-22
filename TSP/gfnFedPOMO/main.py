@@ -5,7 +5,7 @@
 ##########################################################################################
 # Machine Environment Config
 
-DEBUG_MODE = True
+DEBUG_MODE = False
 USE_CUDA = not DEBUG_MODE
 CUDA_DEVICE_NUM = 1
 
@@ -32,7 +32,8 @@ from utils.utils import *
 
 from TSPTrainer import TSPTrainer as Trainer
 from TSPModel import TSPModel as Model
-from TSPGFlowNetEnv import TSPGFlowNetEnv, TSPEnvAdapter
+from TSPGFlowNetEnv import TSPGFlowNetEnv
+from TSPEnvAdapter import TSPEnvAdapter
 
 from plots_train_saved import *
 
@@ -67,29 +68,33 @@ gflownet_params = {
     'exploration_prob': 0.05,  # 增加随机探索概率（从0.01到0.05）
     'best_boost': 5.0,        # 增加最佳解决方案的提升因子（从3.0到5.0）
     'weight_temp': 1.5,       # 增加权重温度（从1.0到1.5）
-    'lr_logz': 2e-2,          # 增加logZ学习率（从1e-2到2e-2）
+    'lr_logz': 1e-1,          # 增加logZ学习率
+    'alpha': 3.0,             # 奖励函数中的alpha参数，降低使得奖励衰减更慢
+    'base': 2.0,              # 奖励函数中的base参数，控制奖励范围
 }
 
 optimizer_params = {
     'optimizer': {
-        'lr': 5e-4,  # 增加学习率（从1e-4到5e-4）
+        'lr': 1e-3,  # 增加学习率
         'weight_decay': 1e-7  # 减少权重衰减（从1e-6到1e-7）
     },
     'scheduler': {
-        'milestones': [501,], #对于tsp20和tsp50是501，对于tsp100是3001。这里获取要改一下scheduler机制，因为在FedPOMO中应该在total_epochs = epochs × num_rounds = 501 时调整学习率，而不是单独的 epochs 计数达到 501
-        'gamma': 0.1
+        'type': 'cosine',  # 使用余弦退火调度器替代多步骤调度器
+        'T_max': 100,      # 一个完整周期的迭代次数（epochs * num_rounds / 5）
+        'eta_min': 1e-5,   # 最小学习率
+        'warmup_epochs': 5 # 预热阶段的轮次数
     }
 }
 
 trainer_params = {
     'use_cuda': USE_CUDA,
     'cuda_device_num': CUDA_DEVICE_NUM,
-    'epochs': 40,  # 增加训练轮次（从20到40）
-    'train_episodes': 100*1000,
+    'epochs': 20,  
+    'train_episodes': 6400,
     'train_batch_size': 64,
     'logging': {
-        'model_save_interval': 5,  # 更频繁地保存模型
-        'img_save_interval': 5,
+        'model_save_interval': 10,  
+        'img_save_interval': 10,
     },
     'model_load': {
         'enable': False,  # enable loading pre-trained model
@@ -110,9 +115,22 @@ logger_params = {
 def initialize_gfn_model(model_params):
     """Initialize a model with GFlowNet parameters"""
     model = Model(**model_params).to(device)
-    # Initialize logZ parameter with small random value for stability
+    
+    # 更合理地初始化模型权重
+    for name, param in model.named_parameters():
+        if 'weight' in name:
+            if len(param.shape) >= 2:  # 对于二维或更高维的权重矩阵使用xavier初始化
+                torch.nn.init.xavier_uniform_(param, gain=0.01)
+            else:  # 对于一维的偏置使用正态分布初始化
+                torch.nn.init.normal_(param, mean=0.0, std=0.01)
+        elif 'bias' in name:
+            torch.nn.init.zeros_(param)  # 偏置初始化为0
+            
+    # Initialize logZ parameter with more stable initial value
     with torch.no_grad():
+        # 使用问题大小的对数作为logZ的初始值，通常是一个合理的估计
         model.logZ.data = torch.tensor(np.log(model_params['problem_size']), device=device)
+    
     return model
 
 

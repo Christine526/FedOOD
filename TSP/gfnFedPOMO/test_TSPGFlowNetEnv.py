@@ -289,7 +289,7 @@ def test_tsp_env_adapter():
     )
     
     # 创建适配器
-    from TSPGFlowNetEnv import TSPEnvAdapter
+    from TSPEnvAdapter import TSPEnvAdapter
     adapter = TSPEnvAdapter(gfn_env)
     
     # 1. 测试load_problems
