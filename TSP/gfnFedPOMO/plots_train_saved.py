@@ -16,8 +16,7 @@ from utils.utils import *
 # 解析日志文件以获取数据
 def parse_log_data(log_file):
     data = {}
-    current_client = ''  # 当前正在处理的客户端
-    current_epoch = None  # 当前处理的epoch
+    current_client = None  # 当前正在处理的客户端
     current_round = None  # 当前处理的通信轮次
     
     with open(log_file, 'r') as file:
@@ -27,40 +26,42 @@ def parse_log_data(log_file):
             round_match = re.search(r'=================== Communicate Round (\d+) ========================', line)
             if round_match:
                 current_round = int(round_match.group(1))
-                
+            
+            # 检测客户端开始训练
             client_match = re.search(r'\*\*\* (Client\d+):(\w+) Start Training with GFlowNet \*\*\*', line)
             if client_match:
                 current_client = client_match.group(1)
                 client_type = client_match.group(2)
                 if current_client not in data:
                     data[current_client] = {'type': client_type, 'rounds': [], 'epochs': [], 'scores': [], 'losses': []}
-                current_epoch = None  # 重置epoch
             
-            # 检测client标识的行
-            client_id_match = re.search(r'Client (\d+) logZ after training', line)
-            if client_id_match:
-                client_id = int(client_id_match.group(1))
-                current_client = f'Client{client_id}'
-                if current_client not in data:
-                    data[current_client] = {'type': 'Unknown', 'rounds': [], 'epochs': [], 'scores': [], 'losses': []}
-
-            # 检测当前处理的epoch
-            epoch_match = re.search(r'Epoch\s+(\d+)', line)
-            if epoch_match and "Epoch range" not in line:
-                current_epoch = int(epoch_match.group(1))
-
-            # 检测每个epoch的最佳批次平均长度和损失
-            result_match = re.search(r'Epoch\s+(\d+): Train \(100%\)\s+Avg Length: ([\d\.]+), Best Length: ([\d\.]+), Std: ([\d\.]+),\s+Loss: ([\d\.]+)', line)
-            if result_match and current_client and current_round is not None:
+            # 检测每个epoch的训练结果
+            result_match = re.search(r'Epoch\s+(\d+): Train \(100%\)\s+Avg Length: ([\d\.]+), Best Avg Length: ([\d\.]+), Std: ([\d\.]+),\s+Loss: ([\d\.]+)', line)
+            if result_match and current_client is not None and current_round is not None:
                 epoch = int(result_match.group(1))
                 avg_length = float(result_match.group(2))
+                best_avg_length = float(result_match.group(3))
+                std = float(result_match.group(4))
                 loss = float(result_match.group(5))
                 
                 # 添加这条数据到客户端记录中
                 data[current_client]['rounds'].append(current_round)
                 data[current_client]['epochs'].append(epoch)
-                data[current_client]['scores'].append(avg_length)
+                data[current_client]['scores'].append(best_avg_length)  # 使用best_length_AM.avg
                 data[current_client]['losses'].append(loss)
+            
+            # 检测train_best_avg_length_list行，这是更准确的数据来源
+            best_avg_list_match = re.search(r'train_best_avg_length_list = \[([\d\., ]+)\]', line)
+            if best_avg_list_match and current_client is not None:
+                # 解析列表中的所有值
+                values_str = best_avg_list_match.group(1)
+                best_avg_values = [float(val.strip()) for val in values_str.split(',') if val.strip()]
+                
+                # 如果已经有数据，检查是否需要更新
+                if data[current_client]['scores'] and len(best_avg_values) == len(data[current_client]['epochs']):
+                    # 用更准确的值替换之前解析的scores
+                    data[current_client]['scores'] = best_avg_values
+                    print(f"Updated scores for {current_client} with train_best_avg_length_list values")
 
     # 调试输出
     logger = logging.getLogger('root')
@@ -78,7 +79,7 @@ def parse_log_data(log_file):
 
 
 # 绘图函数
-def plot_scores_and_losses(client_data, result_folder, num_rounds=25):
+def plot_scores_and_losses(client_data, result_folder, num_rounds=None):
     client_num = 0
     for client, values in client_data.items():
         client_num += 1
@@ -101,11 +102,8 @@ def plot_scores_and_losses(client_data, result_folder, num_rounds=25):
                 loss_val = float(loss)
                 
                 # 全局序列号 = (round - 1) * epochs_per_round + (epoch - 1)
-                # 例如: round 1, epoch 1 -> 0
-                #       round 1, epoch 2 -> 1
-                #       round 2, epoch 1 -> 2
-                #       round 2, epoch 2 -> 3
-                global_idx = (round_val - 1) * max(values['epochs']) + epoch_val
+                epochs_per_round = max(set(values['epochs']))
+                global_idx = (round_val - 1) * epochs_per_round + epoch_val
                 
                 clean_data.append((global_idx, score_val, loss_val, f"R{round_val}E{epoch_val}"))
             except (ValueError, TypeError):
@@ -127,7 +125,7 @@ def plot_scores_and_losses(client_data, result_folder, num_rounds=25):
         
         # 记录绘图的数据状态
         logger.info(f"Plotting {client} with {len(clean_data)} data points.")
-        logger.info(f"Score range: {min(scores):.4f} - {max(scores):.4f}")
+        logger.info(f"Best Avg Length range: {min(scores):.4f} - {max(scores):.4f}")
         logger.info(f"Loss range: {min(losses):.4f} - {max(losses):.4f}")
         
         # 如果loss值过大，使用log scale
@@ -136,10 +134,10 @@ def plot_scores_and_losses(client_data, result_folder, num_rounds=25):
         # 创建图表
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(15, 8), sharex=True)
         
-        # 绘制 Length 图 (上图)
+        # 绘制 Best Avg Length 图 (上图)
         ax1.plot(global_indices, scores, 'o-', color='#1f77b4', linewidth=1.5, markersize=4)
-        ax1.set_ylabel('Mean Length')
-        ax1.set_title(f"{client} Circuit Mean Length Across All Rounds and Epochs")
+        ax1.set_ylabel('Best Avg Length')
+        ax1.set_title(f"{client} Best Average Length Across All Rounds and Epochs")
         ax1.grid(True, linestyle='--', alpha=0.7)
         
         # 添加垂直线分隔不同的轮次
@@ -165,9 +163,18 @@ def plot_scores_and_losses(client_data, result_folder, num_rounds=25):
         ax2.grid(True, linestyle='--', alpha=0.7)
         
         # 设置X轴刻度和标签
-        # 每个全局步骤显示轮次和epoch
-        ax2.set_xticks(global_indices)
-        ax2.set_xticklabels(labels, rotation=45, ha='right')
+        # 如果数据点太多，只显示部分标签
+        if len(global_indices) > 20:
+            # 每5个点显示一个标签
+            step = len(global_indices) // 10 + 1
+            tick_indices = global_indices[::step]
+            tick_labels = labels[::step]
+            ax2.set_xticks(tick_indices)
+            ax2.set_xticklabels(tick_labels, rotation=45, ha='right')
+        else:
+            ax2.set_xticks(global_indices)
+            ax2.set_xticklabels(labels, rotation=45, ha='right')
+        
         plt.setp(ax2.xaxis.get_majorticklabels(), fontsize=8)
         
         # 添加x轴标签说明
