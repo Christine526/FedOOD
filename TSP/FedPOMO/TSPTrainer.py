@@ -41,6 +41,7 @@ class TSPTrainer:
         else:
             device = torch.device('cpu')
             torch.set_default_tensor_type('torch.FloatTensor')
+        self.device = device
 
         # Main Components
         self.model = Model(**self.model_params)
@@ -148,42 +149,82 @@ class TSPTrainer:
         # Prep
         ###############################################
         self.model.train()
-        self.env.load_problems(batch_size) #生成batch_size个TSP问题实例
+        self.env.load_problems(batch_size)
         reset_state, _, _ = self.env.reset()
         self.model.pre_forward(reset_state)
 
-        prob_list = torch.zeros(size=(batch_size, self.env.pomo_size, 0)) #在代码开始时，prob_list 是一个 3D 张量，其大小为 (batch_size, pomo_size, 0)，其中 batch_size 是批次大小，pomo_size 是 POMO 的个数。0 维是空维度，它将在循环中动态地增长以存储每个目标的选择概率。
+        prob_list = torch.zeros(size=(batch_size, self.env.pomo_size, 0))
         # shape: (batch, pomo, 0~problem)
-
+        
+        # 初始化用于存储每步奖励的张量
+        step_rewards = torch.zeros(size=(batch_size, self.env.pomo_size, self.env.problem_size), 
+                                  device=self.device)
+        # shape: (batch, pomo, problem_size)
+        
         # POMO Rollout
         ###############################################
-        state, reward, done = self.env.pre_step() #调用环境对象的 pre_step 方法，该方法返回当前状态（state）、奖励（reward）和完成标志（done）。它在每个 POMO Rollout 过程的开始阶段调用一次，以初始化环境状态。
-        while not done: #只要完成标志 done 不为 True，就会执行 POMO Rollout 过程，循环选择动作，并记录每个目标的选择概率到 prob_list 中。这个过程会执行多个采样轨迹，每个轨迹都会在循环中更新选择概率。
-            selected, prob = self.model(state) #selected 是模型预测的选取的动作（即选择哪些目标），prob 是每个目标被选择的概率。prob 的形状是 (batch, pomo)，其中每一行表示一个样本在每个 POMO 中选择每个目标的概率。
+        state, reward, done = self.env.pre_step()
+        step_idx = 0  # 用于跟踪当前步骤索引
+        
+        while not done:
+            selected, prob = self.model(state)
             # shape: (batch, pomo)
-            state, reward, done = self.env.step(selected) #调用环境对象的 step 方法，传入模型预测的动作 selected，更新环境状态。它返回更新后的状态 state、奖励 reward 和完成标志 done。
-            prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2) #在每个循环迭代中，将 prob 张量沿着第三个维度连接到 prob_list 中，导致 prob_list 的第三个维度是第三个维度增长为每个 POMO 中选择每个目标的概率。
-        # Loss #在计算损失时，用的就是多个采样轨迹的概率信息作为基线，来计算损失，以减小策略梯度的方差。
+            state, reward, done = self.env.step(selected)
+            
+            # 收集每步的即时奖励
+            step_rewards[:, :, step_idx] = reward
+            
+            prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2)
+            step_idx += 1
+        
+        # 计算Step-wise Discounted Returns (Gt)
         ###############################################
-        advantage = reward - reward.float().mean(dim=1, keepdims=True) #advantage 计算了每个采样轨迹中的奖励与整体奖励均值的差异,即论文中公式3括号内的优势函数
+        # 设置折扣因子gamma（TSP通常使用1.0，表示无折扣）
+        gamma = 1.0
+        
+        # 计算step-wise的Gt（从后向前）
+        step_wise_Gt = torch.zeros_like(step_rewards)
+        step_wise_Gt[:, :, -1] = step_rewards[:, :, -1]  # 最后一步的Gt就是其即时奖励
+        
+        for t in range(self.env.problem_size - 2, -1, -1):
+            step_wise_Gt[:, :, t] = step_rewards[:, :, t] + gamma * step_wise_Gt[:, :, t+1]
+        
+        # Loss
+        ###############################################
+        # 计算step-wise的优势函数和概率日志
+        step_wise_log_prob = prob_list.log()
+        # shape: (batch, pomo, problem_size)
+        
+        # 计算每一步的优势值
+        # 原始代码的优势函数基于最终奖励：advantage = reward - reward.float().mean(dim=1, keepdims=True)
+        # 现在我们使用step-wise的Gt计算每一步的优势
+        step_wise_advantage = step_wise_Gt - step_wise_Gt.mean(dim=1, keepdim=True)
+        
+        # 计算step-wise的损失
+        step_wise_loss = -step_wise_advantage * step_wise_log_prob
+        # shape: (batch, pomo, problem_size)
+        
+        # 在所有步骤上求和并求平均
+        loss_sum_over_steps = step_wise_loss.sum(dim=2)
         # shape: (batch, pomo)
-        log_prob = prob_list.log().sum(dim=2) #log_prob 计算了每个采样轨迹中的目标选择概率的对数之和
-        # size = (batch, pomo)
-        loss = -advantage * log_prob  # Minus Sign: To Increase REWARD 即论文中公式3的后半部分取负，这里使用了梯度上升的方法，希望最大化目标函数advantage * log_prob
-        # shape: (batch, pomo)
-        loss_mean = loss.mean() #结合后续的loss_mean.backward()实现了论文中的公式3，在POMO中loss大部分是负值且递增，reward也是递增，score递减
-
+        loss_mean = loss_sum_over_steps.mean()
+        
         # Score
         ###############################################
-        max_pomo_reward, _ = reward.max(dim=1)  # get best results from pomo #从每个问题（pomo）的奖励中选择最大的奖励值。这是为了衡量在每个问题中获得的最佳结果。
-        score_mean = -max_pomo_reward.float().mean()  # negative sign to make positive value #因为在TSPEnv.py中有reward = -self._get_travel_distance()，这里再取一个负号相当于得到self._get_travel_distance()
-
+        # 计算每条轨迹的总回报
+        total_rewards = step_rewards.sum(dim=2)
+        # shape: (batch, pomo)
+        
+        max_pomo_reward, _ = total_rewards.max(dim=1)  # 获取每个问题实例的最佳POMO轨迹回报
+        score_mean = -max_pomo_reward.float().mean()  # 取负值使得得分为正值
+        
         # Step & Return
         ###############################################
-        self.model.zero_grad() #将模型的梯度清零，以准备接收新一轮的梯度更新。
-        loss_mean.backward() #用于计算loss_mean关于模型参数的梯度
-        self.optimizer.step() #基于计算得到的梯度，使用优化器更新模型的参数。这将调整模型以使其更好地适应给定的训练数据。
-        return score_mean.item(), loss_mean.item() #返回本次训练步骤的两个值。score_mean.item()表示当前步骤中最大化奖励的平均值，loss_mean.item()表示当前步骤中的损失函数的值。
+        self.model.zero_grad()
+        loss_mean.backward()
+        self.optimizer.step()
+        
+        return score_mean.item(), loss_mean.item()
     
     
 
