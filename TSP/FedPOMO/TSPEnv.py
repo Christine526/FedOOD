@@ -91,15 +91,11 @@ class TSPEnv:
         if self.selected_count > 0:  # 不是第一步
             prev_node = self.current_node  # 上一个选择的节点
             
-            # 正确获取节点坐标
-            # 创建索引张量用于gather操作
-            batch_idx = torch.arange(self.batch_size).view(-1, 1).expand(-1, self.pomo_size)
-            # shape: (batch, pomo)
-            
+            # 直接使用已有的BATCH_IDX
             # 获取前一个节点和当前节点的坐标
-            prev_coords = self.problems[batch_idx, prev_node]
+            prev_coords = self.problems[self.BATCH_IDX, prev_node]
             # shape: (batch, pomo, 2)
-            current_coords = self.problems[batch_idx, selected]
+            current_coords = self.problems[self.BATCH_IDX, selected]
             # shape: (batch, pomo, 2)
             
             # 计算欧氏距离
