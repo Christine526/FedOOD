@@ -195,14 +195,22 @@ class TSPTrainer:
         step_wise_log_prob = prob_list.log()
         # shape: (batch, pomo, problem_size)
         
-        # 计算每一步的优势值
-        # 原始代码的优势函数基于最终奖励：advantage = reward - reward.float().mean(dim=1, keepdims=True)
-        # 现在我们使用step-wise的Gt计算每一步的优势
-        step_wise_advantage = step_wise_Gt - step_wise_Gt.mean(dim=1, keepdim=True)
+        # 修改：使用完整回路距离作为奖励
+        # 获取完整回路距离（包括返回起点）
+        complete_tour_distances = self.env._get_travel_distance()  # 正值，表示距离
+        complete_tour_rewards = -complete_tour_distances  # 负值，表示奖励
+        
+        # 更新：使用完整回路奖励计算优势
+        advantage = complete_tour_rewards - complete_tour_rewards.mean(dim=1, keepdim=True)
+        # shape: (batch, pomo)
+        
+        # 计算每一步的优势值（根据完整回路）
+        # 将advantage扩展到每一步
+        step_wise_advantage = advantage.unsqueeze(2).expand_as(step_wise_log_prob)
         
         # 计算step-wise的损失
         step_wise_loss = -step_wise_advantage * step_wise_log_prob
-        # shape: (batch, pomo, problem_size)
+        # shape: (batch, pomo, problem)
         
         # 在所有步骤上求和并求平均
         loss_sum_over_steps = step_wise_loss.sum(dim=2)
@@ -211,11 +219,8 @@ class TSPTrainer:
         
         # Score
         ###############################################
-        # 计算每条轨迹的总回报
-        total_rewards = step_rewards.sum(dim=2)
-        # shape: (batch, pomo)
-        
-        max_pomo_reward, _ = total_rewards.max(dim=1)  # 获取每个问题实例的最佳POMO轨迹回报
+        # 修改：使用完整回路距离计算得分
+        max_pomo_reward, _ = complete_tour_rewards.max(dim=1)  # 获取每个问题实例的最佳POMO轨迹回报
         score_mean = -max_pomo_reward.float().mean()  # 取负值使得得分为正值
         
         # Step & Return
