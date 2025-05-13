@@ -177,12 +177,12 @@ class TSPTrainer:
             prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2)
             step_idx += 1
         
-        # 计算Step-wise Discounted Returns (Gt)
+        # 构造 step-wise Gt (从后向前)
         ###############################################
-        # 设置折扣因子gamma（TSP通常使用1.0，表示无折扣）
+        # 设置折扣因子gamma (TSP通常使用1.0，表示无折扣)
         gamma = 1.0
         
-        # 计算step-wise的Gt（从后向前）
+        # 计算每一步的Gt (总回报)
         step_wise_Gt = torch.zeros_like(step_rewards)
         step_wise_Gt[:, :, -1] = step_rewards[:, :, -1]  # 最后一步的Gt就是其即时奖励
         
@@ -191,26 +191,21 @@ class TSPTrainer:
         
         # Loss
         ###############################################
-        # 计算step-wise的优势函数和概率日志
+        # 计算每步的概率日志
         step_wise_log_prob = prob_list.log()
         # shape: (batch, pomo, problem_size)
         
-        # 修改：使用完整回路距离作为奖励
-        # 获取完整回路距离（包括返回起点）
-        complete_tour_distances = self.env._get_travel_distance()  # 正值，表示距离
-        complete_tour_rewards = -complete_tour_distances  # 负值，表示奖励
+        # 计算baseline (每一步所有POMO轨迹Gt的平均值)
+        baseline = step_wise_Gt.mean(dim=1, keepdim=True)
+        # shape: (batch, 1, problem_size)
         
-        # 更新：使用完整回路奖励计算优势
-        advantage = complete_tour_rewards - complete_tour_rewards.mean(dim=1, keepdim=True)
-        # shape: (batch, pomo)
-        
-        # 计算每一步的优势值（根据完整回路）
-        # 将advantage扩展到每一步
-        step_wise_advantage = advantage.unsqueeze(2).expand_as(step_wise_log_prob)
+        # 计算step-wise advantage
+        step_wise_advantage = step_wise_Gt - baseline
+        # shape: (batch, pomo, problem_size)
         
         # 计算step-wise的损失
         step_wise_loss = -step_wise_advantage * step_wise_log_prob
-        # shape: (batch, pomo, problem)
+        # shape: (batch, pomo, problem_size)
         
         # 在所有步骤上求和并求平均
         loss_sum_over_steps = step_wise_loss.sum(dim=2)
@@ -219,7 +214,10 @@ class TSPTrainer:
         
         # Score
         ###############################################
-        # 修改：使用完整回路距离计算得分
+        # 为了评估指标一致性，仍然使用完整回路距离计算得分
+        complete_tour_distances = self.env._get_travel_distance()  # 正值，表示距离
+        complete_tour_rewards = -complete_tour_distances  # 负值，表示奖励
+        
         max_pomo_reward, _ = complete_tour_rewards.max(dim=1)  # 获取每个问题实例的最佳POMO轨迹回报
         score_mean = -max_pomo_reward.float().mean()  # 取负值使得得分为正值
         
