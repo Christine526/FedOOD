@@ -1,6 +1,6 @@
-
 import torch
 import numpy as np
+import os
 
 #生成 batch_size 个TSP实例，每个实例具有 problem_size 个节点，这些节点在二维空间中随机分布。
 def get_random_problems(batch_size, problem_size, distribution='uniform'):
@@ -58,3 +58,60 @@ def augment_xy_data_by_8_fold(problems):
     # shape: (8*batch, problem, 2)
 
     return aug_problems
+
+def load_tsp_dataset(batch_size, file_path, normalize=True):
+    """
+    加载TSP格式的数据集文件
+    
+    Args:
+        batch_size: 批次大小，复制数据集多少次以形成批次
+        file_path: TSP数据文件的路径 
+        normalize: 是否将坐标归一化到[0,1]范围
+    
+    Returns:
+        torch.Tensor: 形状为(batch_size, problem_size, 2)的坐标张量
+    """
+    coordinates = []
+    
+    with open(file_path, 'r') as f:
+        lines = f.readlines()
+        
+        # 跳过文件头部，直到找到NODE_COORD_SECTION
+        start_idx = -1
+        for i, line in enumerate(lines):
+            if line.strip() == "NODE_COORD_SECTION":
+                start_idx = i + 1
+                break
+        
+        if start_idx == -1:
+            raise ValueError("无法在文件中找到NODE_COORD_SECTION")
+        
+        # 读取坐标直到EOF
+        for i in range(start_idx, len(lines)):
+            line = lines[i].strip()
+            if line == "EOF":
+                break
+            
+            parts = line.split()
+            if len(parts) >= 3:  # 确保行包含足够的数据
+                # TSP格式: 索引 x坐标 y坐标
+                x, y = float(parts[1]), float(parts[2])
+                coordinates.append([x, y])
+    
+    # 转换为numpy数组
+    coord_array = np.array(coordinates)
+    
+    # 归一化坐标到[0,1]范围
+    if normalize:
+        min_vals = np.min(coord_array, axis=0)
+        max_vals = np.max(coord_array, axis=0)
+        coord_array = (coord_array - min_vals) / (max_vals - min_vals)
+    
+    # 转换为pytorch张量并扩展为批次
+    coord_tensor = torch.tensor(coord_array, dtype=torch.float32)
+    problem_size = coord_tensor.shape[0]
+    
+    # 创建批次
+    batched_coords = coord_tensor.unsqueeze(0).expand(batch_size, problem_size, 2)
+    
+    return batched_coords

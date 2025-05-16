@@ -43,7 +43,7 @@ num_clients = 3 # 更改num_clients时也需要更改client_env_params
 num_rounds = 25
 
 env_params = {
-    'problem_size': 20,
+    'problem_size': 20, 
     'pomo_size': 20,
 }
 

@@ -1,7 +1,8 @@
 from dataclasses import dataclass
 import torch
+import os
 
-from TSProblemDef import get_random_problems, augment_xy_data_by_8_fold
+from TSProblemDef import get_random_problems, augment_xy_data_by_8_fold, load_tsp_dataset
 
 @dataclass
 class Reset_State:
@@ -29,6 +30,9 @@ class TSPEnv:
         self.problem_size = env_params['problem_size']
         self.pomo_size = env_params['pomo_size']
         self.distribution = env_params.get('distribution', 'uniform')  # 默认使用均匀分布
+        self.dataset_path = env_params.get('dataset_path', None)  # 数据集文件路径
+        self.use_dataset = self.dataset_path is not None and os.path.exists(self.dataset_path)
+        self.normalize_dataset = env_params.get('normalize_dataset', True)  # 是否归一化数据集
 
         # Const @Load_Problem
         ####################################
@@ -50,7 +54,19 @@ class TSPEnv:
     def load_problems(self, batch_size, aug_factor=1):
         self.batch_size = batch_size
 
-        self.problems = get_random_problems(batch_size, self.problem_size, distribution=self.distribution)
+        if self.use_dataset:
+            # 加载预定义数据集
+            self.problems = load_tsp_dataset(batch_size, self.dataset_path, self.normalize_dataset)
+            # 如果从数据集加载的问题规模与指定的不同，需要更新problem_size
+            loaded_problem_size = self.problems.shape[1]
+            if loaded_problem_size != self.problem_size:
+                self.problem_size = loaded_problem_size
+                self.pomo_size = self.problem_size
+                print(f"Warning: 从数据集加载的问题规模({loaded_problem_size})与指定规模({self.problem_size})不同，已更新为实际规模")
+        else:
+            # 随机生成问题
+            self.problems = get_random_problems(batch_size, self.problem_size, distribution=self.distribution)
+            
         # problems.shape: (batch, problem, 2)
         if aug_factor > 1:
             if aug_factor == 8:

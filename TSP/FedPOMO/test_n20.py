@@ -33,6 +33,8 @@ env_params = {
     'problem_size': 20,
     'pomo_size': 20,
     'distribution': 'gaussian', #指定测试实例的分布为gaussian、cluster或uniform，如果不在这里指定则默认是uniform
+    'dataset_path': 'datasets/wi29.tsp',
+    'normalize_dataset': True,
 }
 
 model_params = {
@@ -50,9 +52,9 @@ tester_params = {
     'use_cuda': USE_CUDA,
     'cuda_device_num': CUDA_DEVICE_NUM,
     'model_load': {        
-        'path': 'result/20250511_234035_train__tsp_n20',  # directory path of pre-trained model and log files saved.
+        'path': 'result/20250513_213444_train__tsp_n20',  # directory path of pre-trained model and log files saved.
         'type': 'globalModel',  # 可以是 'globalModel' 或 'checkpoint'
-        'epoch': 10,  # epoch version of pre-trained model to laod.
+        'epoch': 25,  # epoch version of pre-trained model to laod.
     },
     'test_episodes': 100*1000,
     'test_batch_size': 10000,
@@ -79,6 +81,13 @@ def main():
 
     create_logger(**logger_params)
     _print_config()
+
+     # 检查数据集文件是否存在
+    dataset_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), env_params['dataset_path'])
+    if not os.path.exists(dataset_path):
+        raise FileNotFoundError(f"数据集文件不存在: {dataset_path}")
+    
+    print(f"使用数据集: {dataset_path}")
 
     tester = Tester(env_params=env_params,
                     model_params=model_params,
