@@ -111,10 +111,6 @@ class TSPTester:
             reset_state, _, _ = self.env.reset()
             self.model.pre_forward(reset_state)
 
-        # 初始化累积奖励的张量
-        accumulated_rewards = torch.zeros(size=(batch_size * aug_factor, self.env.pomo_size), 
-                                         device=self.device)
-        
         # POMO Rollout
         ###############################################
         state, reward, done = self.env.pre_step()
@@ -123,12 +119,18 @@ class TSPTester:
             # shape: (batch, pomo)
             state, reward, done = self.env.step(selected)
             
-            # 累积每步的即时奖励
-            accumulated_rewards += reward
+        # 使用_get_travel_distance()计算完整回路距离
+        ###############################################
+        complete_tour_distances = self.env._get_travel_distance()  # 正值，表示距离
+        # shape: (batch*aug_factor, pomo)
+        
+        # 取负值作为奖励（最小化距离即最大化奖励）
+        complete_tour_rewards = -complete_tour_distances
+        # shape: (batch*aug_factor, pomo)
 
         # Return
         ###############################################
-        aug_reward = accumulated_rewards.reshape(aug_factor, batch_size, self.env.pomo_size)
+        aug_reward = complete_tour_rewards.reshape(aug_factor, batch_size, self.env.pomo_size)
         # shape: (augmentation, batch, pomo)
 
         max_pomo_reward, _ = aug_reward.max(dim=2)  # get best results from pomo
