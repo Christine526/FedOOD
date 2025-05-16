@@ -87,44 +87,25 @@ class TSPEnv:
     def step(self, selected):
         # selected.shape: (batch, pomo)
 
-        # 计算即时奖励（第一步设为0，其他步骤计算与前一节点的距离）
-        if self.selected_count > 0:  # 不是第一步
-            prev_node = self.current_node  # 上一个选择的节点
-            
-            # 直接使用已有的BATCH_IDX
-            # 获取前一个节点和当前节点的坐标
-            prev_coords = self.problems[self.BATCH_IDX, prev_node]
-            # shape: (batch, pomo, 2)
-            current_coords = self.problems[self.BATCH_IDX, selected]
-            # shape: (batch, pomo, 2)
-            
-            # 计算欧氏距离
-            distance = torch.sqrt(torch.sum((prev_coords - current_coords) ** 2, dim=2))
-            # shape: (batch, pomo)
-            
-            # 负距离作为奖励
-            current_step_reward = -distance
-        else:  # 第一步
-            current_step_reward = torch.zeros(self.batch_size, self.pomo_size, device=self.problems.device)
-        
-        # 更新状态（与原代码相同）
         self.selected_count += 1
         self.current_node = selected
         # shape: (batch, pomo)
         self.selected_node_list = torch.cat((self.selected_node_list, self.current_node[:, :, None]), dim=2)
         # shape: (batch, pomo, 0~problem)
 
-        # 更新步骤状态（与原代码相同）
+        # UPDATE STEP STATE
         self.step_state.current_node = self.current_node
         # shape: (batch, pomo)
         self.step_state.ninf_mask[self.BATCH_IDX, self.POMO_IDX, self.current_node] = float('-inf')
         # shape: (batch, pomo, node)
 
-        # 返回值
+        # returning values
         done = (self.selected_count == self.problem_size)
-        # 无论是否done，都返回当前步骤的奖励
-        reward = current_step_reward
-        
+        if done:
+            reward = -self._get_travel_distance()  # note the minus sign!因为要Minimizing Distance即Maximizing Reward
+        else:
+            reward = None
+
         return self.step_state, reward, done
 
     def _get_travel_distance(self):

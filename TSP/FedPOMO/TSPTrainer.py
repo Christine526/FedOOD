@@ -156,56 +156,34 @@ class TSPTrainer:
         prob_list = torch.zeros(size=(batch_size, self.env.pomo_size, 0))
         # shape: (batch, pomo, 0~problem)
         
-        # 初始化用于存储每步奖励的张量
-        step_rewards = torch.zeros(size=(batch_size, self.env.pomo_size, self.env.problem_size), 
-                                  device=self.device)
-        # shape: (batch, pomo, problem_size)
-        
         # POMO Rollout
         ###############################################
         state, reward, done = self.env.pre_step()
-        step_idx = 0  # 用于跟踪当前步骤索引
         
         while not done:
             selected, prob = self.model(state)
             # shape: (batch, pomo)
             state, reward, done = self.env.step(selected)
-            
-            # 收集每步的即时奖励
-            step_rewards[:, :, step_idx] = reward
-            
-            prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2)
-            step_idx += 1
-        
-        # 构造 step-wise Gt (从后向前)
-        ###############################################
-        # 设置折扣因子gamma (TSP通常使用1.0，表示无折扣)
-        gamma = 1.0
-        
-        # 计算每一步的Gt (总回报)
-        step_wise_Gt = torch.zeros_like(step_rewards)
-        step_wise_Gt[:, :, -1] = step_rewards[:, :, -1]  # 最后一步的Gt就是其即时奖励
-        
-        for t in range(self.env.problem_size - 2, -1, -1):
-            step_wise_Gt[:, :, t] = step_rewards[:, :, t] + gamma * step_wise_Gt[:, :, t+1]
+            prob_list = torch.cat((prob_list, prob[:, :, None]), dim=2) 
         
         # Loss
         ###############################################
-        # 计算每步的概率日志
+        # 计算step-wise的优势函数和概率日志
         step_wise_log_prob = prob_list.log()
         # shape: (batch, pomo, problem_size)
         
-        # 计算baseline (每一步所有POMO轨迹Gt的平均值)
-        baseline = step_wise_Gt.mean(dim=1, keepdim=True)
-        # shape: (batch, 1, problem_size)
         
-        # 计算step-wise advantage
-        step_wise_advantage = step_wise_Gt - baseline
-        # shape: (batch, pomo, problem_size)
+        # 更新：使用完整回路奖励计算优势
+        advantage = reward - reward.float().mean(dim=1, keepdims=True)
+        # shape: (batch, pomo)
+        
+        # 计算每一步的优势值（根据完整回路）
+        # 将advantage扩展到每一步
+        step_wise_advantage = advantage.unsqueeze(2).expand_as(step_wise_log_prob)
         
         # 计算step-wise的损失
         step_wise_loss = -step_wise_advantage * step_wise_log_prob
-        # shape: (batch, pomo, problem_size)
+        # shape: (batch, pomo, problem)
         
         # 在所有步骤上求和并求平均
         loss_sum_over_steps = step_wise_loss.sum(dim=2)
@@ -214,13 +192,11 @@ class TSPTrainer:
         
         # Score
         ###############################################
-        # 为了评估指标一致性，仍然使用完整回路距离计算得分
-        complete_tour_distances = self.env._get_travel_distance()  # 正值，表示距离
-        complete_tour_rewards = -complete_tour_distances  # 负值，表示奖励
-        
-        max_pomo_reward, _ = complete_tour_rewards.max(dim=1)  # 获取每个问题实例的最佳POMO轨迹回报
-        score_mean = -max_pomo_reward.float().mean()  # 取负值使得得分为正值
-        
+        # 修改：使用完整回路距离计算得分
+        max_pomo_reward, _ = reward.max(dim=1)  # get best results from pomo #从每个问题（pomo）的奖励中选择最大的奖励值。这是为了衡量在每个问题中获得的最佳结果。
+        score_mean = -max_pomo_reward.float().mean()  # negative sign to make positive value #因为在TSPEnv.py中有reward = -self._get_travel_distance()，这里再取一个负号相当于得到self._get_travel_distance()
+
+
         # Step & Return
         ###############################################
         self.model.zero_grad()
