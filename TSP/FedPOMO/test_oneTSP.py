@@ -30,9 +30,9 @@ from TSPTester import TSPTester as Tester
 # parameters
 
 env_params = {
-    'problem_size': 29,  # wi29的问题规模为29个城市
-    'pomo_size': 29,     # 设置为问题规模相同
-    'dataset_path': 'datasets/wi29.tsp',  # 数据集路径
+    'problem_size': 980,  # wi29的问题规模为29个城市
+    'pomo_size': 980,     # 设置为问题规模相同
+    'dataset_path': 'datasets/lu980.tsp',  # 数据集路径
     'normalize_dataset': True,  # 是否将坐标归一化到[0,1]范围
 }
 
@@ -51,11 +51,11 @@ tester_params = {
     'use_cuda': USE_CUDA,
     'cuda_device_num': CUDA_DEVICE_NUM,
     'model_load': {        
-        'path': 'result/20250513_213444_train__tsp_n20',  # 预训练模型目录
+        'path': 'result/20240428_190622_train__tsp_n20',  # 预训练模型目录
         'type': 'globalModel',  # 可以是 'globalModel' 或 'checkpoint'
-        'epoch': 10,  # 预训练模型的epoch版本
+        'epoch': 25,  # 预训练模型的epoch版本
     },
-    'test_episodes': 100,  # 减少测试次数
+    'test_episodes': 1,  # 针对同一个问题，测试多少次都不会变
     'test_batch_size': 1,  # 批次大小为1
     'augmentation_enable': True,
     'aug_factor': 8,
