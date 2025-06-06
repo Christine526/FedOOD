@@ -7,7 +7,7 @@
 
 DEBUG_MODE = False
 USE_CUDA = not DEBUG_MODE
-CUDA_DEVICE_NUM = 5
+CUDA_DEVICE_NUM = 6
 
 
 ##########################################################################################
@@ -40,7 +40,7 @@ device = torch.device(f"cuda:{CUDA_DEVICE_NUM}" if USE_CUDA else "cpu")
 
 # parameters to change
 num_clients = 3 # 更改num_clients时也需要更改client_env_params
-num_rounds = 62
+num_rounds = 31
 
 env_params = {
     'problem_size': 100,
@@ -72,7 +72,7 @@ optimizer_params = {
 trainer_params = {
     'use_cuda': USE_CUDA,
     'cuda_device_num': CUDA_DEVICE_NUM,
-    'epochs': 50,
+    'epochs': 100,
     'train_episodes': 100*1000,
     'train_batch_size': 64,
     'logging': {

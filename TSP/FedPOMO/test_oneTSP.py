@@ -3,7 +3,7 @@
 
 DEBUG_MODE = False
 USE_CUDA = not DEBUG_MODE
-CUDA_DEVICE_NUM = 2
+CUDA_DEVICE_NUM = 5
 
 
 ##########################################################################################
@@ -30,9 +30,9 @@ from TSPTester import TSPTester as Tester
 # parameters
 
 env_params = {
-    'problem_size': 980,  # wi29的问题规模为29个城市
-    'pomo_size': 980,     # 设置为问题规模相同
-    'dataset_path': 'datasets/lu980.tsp',  # 数据集路径
+    'problem_size': 29,  # wi29的问题规模为29个城市
+    'pomo_size': 29,     # 设置为问题规模相同
+    'dataset_path': 'datasets/wi29.tsp',  # 数据集路径
     'normalize_dataset': True,  # 是否将坐标归一化到[0,1]范围
 }
 
@@ -51,7 +51,7 @@ tester_params = {
     'use_cuda': USE_CUDA,
     'cuda_device_num': CUDA_DEVICE_NUM,
     'model_load': {        
-        'path': 'result/20240428_190622_train__tsp_n20',  # 预训练模型目录
+        'path': 'result/20250516_194330_train__tsp_n20',  # 预训练模型目录
         'type': 'globalModel',  # 可以是 'globalModel' 或 'checkpoint'
         'epoch': 25,  # 预训练模型的epoch版本
     },
@@ -65,7 +65,7 @@ if tester_params['augmentation_enable']:
 
 logger_params = {
     'log_file': {
-        'desc': 'test__tsp_wi29',
+        'desc': 'test__tsp_oneTSP',
         'filename': 'run_log'
     }
 }
